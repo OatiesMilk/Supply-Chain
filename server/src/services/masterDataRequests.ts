@@ -169,10 +169,13 @@ export async function requestLabels(db: Pick<Prisma.TransactionClient, 'accountM
   rows: ReadonlyArray<Pick<RequestRow, 'accountManagerIds' | 'supplierCategoryIds'>>): Promise<RequestLabels> {
   const amIds = [...new Set(rows.flatMap(row => row.accountManagerIds))];
   const categoryIds = [...new Set(rows.flatMap(row => row.supplierCategoryIds))];
-  const [ams, categories] = await Promise.all([
-    amIds.length ? db.accountManager.findMany({ where: { id: { in: amIds } }, select: { id: true, name: true, isActive: true } }) : [],
-    categoryIds.length ? db.supplierCategory.findMany({ where: { id: { in: categoryIds } }, select: { id: true, name: true, isActive: true } }) : [],
-  ]);
+  // Sequential so a caller passing an interactive transaction client never overlaps queries on one connection.
+  const ams = amIds.length
+    ? await db.accountManager.findMany({ where: { id: { in: amIds } }, select: { id: true, name: true, isActive: true } })
+    : [];
+  const categories = categoryIds.length
+    ? await db.supplierCategory.findMany({ where: { id: { in: categoryIds } }, select: { id: true, name: true, isActive: true } })
+    : [];
   return { accountManagers: new Map(ams.map(row => [row.id, row])), categories: new Map(categories.map(row => [row.id, row])) };
 }
 const choices = (ids: readonly string[], lookup: Map<string, Choice>, fallback: string) =>

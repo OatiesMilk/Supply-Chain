@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../db';
 import { requireResource, requireAuth, requireRole } from '../middleware/auth';
 import { sendEmail } from '../services/mailer';
+import { resolveMailProvider } from '../services/mailProvider';
 import { asyncRoute } from '../middleware/asyncRoute';
 import { deploymentStatus } from '../services/deploymentStatus';
 import { getRolePermissionEditor, saveRolePermissions, safePolicyAudit } from '../services/permissionManagement';
@@ -100,16 +101,13 @@ router.get('/audit-log', requireAuth, requireResource('admin'), requireRole('ADM
 router.get('/integration-status', requireAuth, requireResource('admin'), requireRole('ADMIN'), asyncRoute(async (_req, res) => {
   const azureConfigured = !!(process.env.AZURE_CLIENT_ID && process.env.AZURE_CLIENT_SECRET);
   const azureTenant = process.env.AZURE_TENANT_ID || 'common';
-  const smtpConfigured = !!process.env.SMTP_HOST;
+  // Same resolver the sender uses, so diagnostics and real sends cannot disagree.
+  const mail = resolveMailProvider(process.env);
   const appUrl = process.env.APP_URL || 'http://localhost:3000';
 
   const totalUsers = await prisma.user.count();
   const activeUsers = await prisma.user.count({ where: { isActive: true } });
   const microsoftLinked = await prisma.user.count({ where: { microsoftOid: { not: null } } });
-
-  let emailMethod: 'graph' | 'smtp' | 'mock' = 'mock';
-  if (azureConfigured && process.env.AZURE_TENANT_ID) emailMethod = 'graph';
-  else if (smtpConfigured) emailMethod = 'smtp';
 
   res.json({
     azure_sso: {
@@ -118,8 +116,11 @@ router.get('/integration-status', requireAuth, requireResource('admin'), require
       redirect_uri: azureConfigured ? `${appUrl}/api/v1/auth/microsoft/callback` : null,
     },
     email: {
-      method: emailMethod,
-      smtp_host: smtpConfigured ? process.env.SMTP_HOST : null,
+      method: mail.method,
+      provider_setting: mail.setting,
+      configured: mail.configured,
+      config_error: mail.configError,
+      smtp_host: mail.smtpConfigured ? process.env.SMTP_HOST!.trim() : null,
       from: process.env.SMTP_FROM || null,
     },
     users: {

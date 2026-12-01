@@ -1,3 +1,5 @@
+// Must stay the first import: blanks provider env before src/db.ts runs dotenv.config().
+import './isolateProviderEnv';
 import { afterEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { prisma } from '../src/db';
@@ -106,12 +108,13 @@ test('admin audit, integration status and user listing forward database failures
 });
 
 test('admin test email forwards unexpected transport setup errors without using a provider', async () => {
-  const envKeys = ['SMTP_HOST', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID'];
+  const envKeys = ['SMTP_HOST', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'MAIL_PROVIDER'];
   const previous = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   const failure = new Error('Isolated transport setup failure');
   stub(nodemailer, 'createTransport', () => { throw failure; });
   try {
-    for (const key of envKeys) delete process.env[key];
+    // Blank (never delete) so server/.env cannot rehydrate a provider or MAIL_PROVIDER.
+    for (const key of envKeys) process.env[key] = '';
     process.env.SMTP_HOST = 'isolated-transport.test';
     let forwarded: unknown;
     await handler(admin, '/test-email')({ body: { to: 'admin@example.test' } }, {
@@ -120,7 +123,7 @@ test('admin test email forwards unexpected transport setup errors without using 
     assert.equal(forwarded, failure);
   } finally {
     for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      process.env[key] = value ?? ''; // provider keys stay blank, never deleted
     }
   }
 });
