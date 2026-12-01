@@ -110,6 +110,13 @@ export function dashboardRunDaysLate(record: DeliveryRecord, today = manilaToday
 }
 
 export const PRIORITY_LOCKED_NOTE = 'Priority is locked after transport completion.';
+/** RMA rows display "Complete" and may never have had a transport leg (Internal Printing, supplier movement). */
+export const RMA_PRIORITY_LOCKED_NOTE = 'Priority is locked after RMA completion.';
+
+/** Category-accurate locked-priority explanation; non-RMA keeps the long-standing transport wording. */
+export function priorityLockedNote(category?: string | null): string {
+  return category === 'RMA' ? RMA_PRIORITY_LOCKED_NOTE : PRIORITY_LOCKED_NOTE;
+}
 
 /** Delivered is the only state with no further transitions, so its Priority is read-only for every role. */
 export function isPriorityLocked(record: Pick<DeliveryRecord, 'status'>): boolean {

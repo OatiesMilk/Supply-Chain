@@ -16,7 +16,7 @@ import { recordLabel } from '@/utils/recordLabel';
 import {
   isDraftRecord,
   isPriorityLocked,
-  PRIORITY_LOCKED_NOTE,
+  priorityLockedNote,
   selectableStatuses,
   submissionErrors,
 } from '@/utils/recordLifecycle';
@@ -449,7 +449,7 @@ export function RecordOverviewTab({
               >
                 {record.collection_verified ? 'Collection Verified' : 'Pending Verification'}
               </span>
-              {priorityLocked && <span className="text-xs text-slate-500">{PRIORITY_LOCKED_NOTE}</span>}
+              {priorityLocked && <span className="text-xs text-slate-500">{priorityLockedNote(record.category)}</span>}
             </div>
           )}
           {record.amount != null && (
@@ -623,7 +623,7 @@ export function RecordOverviewTab({
                   <span className="font-semibold text-slate-800">{row.value}</span>
                 </div>
               ))}
-              {priorityLocked && <p className="text-xs text-slate-500">{PRIORITY_LOCKED_NOTE}</p>}
+              {priorityLocked && <p className="text-xs text-slate-500">{priorityLockedNote(record.category)}</p>}
             </div>
 
             {isRma && (
@@ -709,7 +709,7 @@ export function RecordOverviewTab({
                 <div className="space-y-1">
                   <span className={labelCls}>Priority</span>
                   <p className="font-semibold text-slate-800">{record.priority}</p>
-                  <p className="text-xs text-slate-500">{PRIORITY_LOCKED_NOTE}</p>
+                  <p className="text-xs text-slate-500">{priorityLockedNote(record.category)}</p>
                 </div>
               )}
               {canEditFull && isRma && (
