@@ -1248,3 +1248,23 @@ test('route hydration and popstate are history-neutral: alias + extra params and
     if (saved) Object.defineProperty(globalThis, 'window', saved); else Reflect.deleteProperty(globalThis, 'window');
   }
 });
+
+
+test('request addition dialog uses wide xl modal, pinned actions and two-column picker grids', async () => {
+  installLegacySession('TASS', 'rma');
+  mock.method(api, 'getAccountManagers', async () => [{ id: 'am-1', name: 'A. Santos', is_active: true }]);
+  mock.method(api, 'getSupplierCategories', async () => [{ id: 'cat-1', name: 'Printers', is_active: true }]);
+  await mounted(React.createElement(MasterDataAdditionRequestDialog, { onClose() {} }), async doc => {
+    const dialog = doc.querySelector('dialog[open]')!;
+    const dialogTokens = dialog.className.split(/\s+/);
+    assert.ok(dialogTokens.includes('max-w-2xl'), 'request modal uses wide max-w-2xl size');
+    assert.ok(dialogTokens.includes('overflow-hidden'), 'dialog clips outer shell so inner body scrolls');
+    assert.ok(!dialogTokens.includes('flex'), 'dialog element avoids direct flex class so closed state stays hidden');
+    const amGrid = dialog.querySelector('fieldset div.grid');
+    assert.ok(amGrid?.className.includes('sm:grid-cols-2'), 'Account Manager choices wrap in two columns on sm+');
+    const scrollBody = dialog.querySelector('div.overflow-y-auto.flex-1');
+    const sendButton = [...dialog.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'Send request');
+    assert.ok(scrollBody?.contains(dialog.querySelector('form')), 'form sits inside scrollable middle region');
+    assert.ok(sendButton && !scrollBody?.contains(sendButton), 'Send request button stays pinned outside scroll body');
+  });
+});

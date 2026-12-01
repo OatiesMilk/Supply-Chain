@@ -52,33 +52,41 @@ export function RequestFieldsEditor({ form, setForm, errors, setErrors, showNote
     setForm(value => ({ ...value, [key]: checked ? [...value[key], id] : value[key].filter(entry => entry !== id) }));
   };
 
+  const addressField = (
+    <Field id={ids.address} label="Address" error={errors.address}>
+      <textarea id={ids.address} value={form.address} maxLength={1000} rows={2} className={inputClass} onChange={set('address')} {...describedBy(ids.address, errors.address)} />
+    </Field>
+  );
+
   return (
     <>
-      <Field id={ids.name} label={`${entityLabel(form.entity_type)} name`} required error={errors.name}>
-        <input id={ids.name} value={form.name} maxLength={200} autoComplete="organization" className={inputClass} onChange={set('name')} {...describedBy(ids.name, errors.name)} />
-      </Field>
-      <Field id={ids.sap} label={company ? 'SAP number(s)' : 'SAP / reference number'} error={errors.sap_numbers}
-        hint={company ? 'Optional for walk-in clients; add multiple for enterprise accounts.' : `Optional; up to ${maxSaps}.`}>
-        {form.sap_numbers.length > 0 && (
-          <ul className="flex flex-wrap gap-1.5" aria-label="SAP numbers to send">
-            {form.sap_numbers.map(sap => (
-              <li key={sap} className={pill}>
-                {sap}
-                <button type="button" aria-label={`Remove SAP number ${sap}`} className="rounded-full p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
-                  onClick={() => setForm(value => ({ ...value, sap_numbers: value.sap_numbers.filter(entry => entry !== sap) }))}>
-                  <X aria-hidden="true" className="h-3 w-3" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <div className="flex gap-2">
-          <input id={ids.sap} value={form.pending_sap} maxLength={50} autoComplete="off" placeholder="e.g., SAP-88231" className={`${inputClass} tabular-nums`}
-            onChange={set('pending_sap')} onKeyDown={onSapKey} {...describedBy(ids.sap, errors.sap_numbers, 'hint')} />
-          <button type="button" onClick={addSap} disabled={!form.pending_sap.trim()}
-            className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Add</button>
-        </div>
-      </Field>
+      <div className="grid items-start gap-4 sm:grid-cols-2">
+        <Field id={ids.name} label={`${entityLabel(form.entity_type)} name`} required error={errors.name}>
+          <input id={ids.name} value={form.name} maxLength={200} autoComplete="organization" className={inputClass} onChange={set('name')} {...describedBy(ids.name, errors.name)} />
+        </Field>
+        <Field id={ids.sap} label={company ? 'SAP number(s)' : 'SAP / reference number'} error={errors.sap_numbers}
+          hint={company ? 'Optional for walk-in clients; add multiple for enterprise accounts.' : `Optional; up to ${maxSaps}.`}>
+          {form.sap_numbers.length > 0 && (
+            <ul className="flex flex-wrap gap-1.5" aria-label="SAP numbers to send">
+              {form.sap_numbers.map(sap => (
+                <li key={sap} className={pill}>
+                  {sap}
+                  <button type="button" aria-label={`Remove SAP number ${sap}`} className="rounded-full p-0.5 text-slate-500 hover:bg-slate-200 hover:text-slate-800"
+                    onClick={() => setForm(value => ({ ...value, sap_numbers: value.sap_numbers.filter(entry => entry !== sap) }))}>
+                    <X aria-hidden="true" className="h-3 w-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex gap-2">
+            <input id={ids.sap} value={form.pending_sap} maxLength={50} autoComplete="off" placeholder="e.g., SAP-88231" className={`${inputClass} tabular-nums`}
+              onChange={set('pending_sap')} onKeyDown={onSapKey} {...describedBy(ids.sap, errors.sap_numbers, 'hint')} />
+            <button type="button" onClick={addSap} disabled={!form.pending_sap.trim()}
+              className="shrink-0 rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Add</button>
+          </div>
+        </Field>
+      </div>
       <div className="grid gap-4 sm:grid-cols-2">
         <Field id={ids.contact} label="Contact person" error={errors.contact_person}>
           <input id={ids.contact} value={form.contact_person} maxLength={200} autoComplete="off" className={inputClass} onChange={set('contact_person')} {...describedBy(ids.contact, errors.contact_person)} />
@@ -97,20 +105,17 @@ export function RequestFieldsEditor({ form, setForm, errors, setErrors, showNote
           </Field>
         </div>
       )}
-      <Field id={ids.address} label="Address" error={errors.address}>
-        <textarea id={ids.address} value={form.address} maxLength={1000} rows={2} className={inputClass} onChange={set('address')} {...describedBy(ids.address, errors.address)} />
-      </Field>
       {company ? (
         <fieldset disabled={managers.isPending || !!managers.error} className="space-y-1.5" aria-describedby={`${ids.am}-hint`} aria-invalid={errors.account_manager_ids ? true : undefined}>
           <legend className="block text-xs font-bold text-slate-700">Account Manager(s)</legend>
-          <div className="max-h-40 space-y-2 overflow-y-auto rounded-lg border border-slate-200 p-3">
+          <div className="grid max-h-36 grid-cols-1 gap-x-4 gap-y-2 overflow-y-auto rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             {amChoices.map(am => (
-              <label key={am.id} className="flex items-start gap-2 text-sm text-slate-700">
-                <input type="checkbox" className="mt-0.5" checked={form.account_manager_ids.includes(am.id)} onChange={event => toggle('account_manager_ids', am.id, event.target.checked)} />
-                <span className="break-words">{am.name}{!am.is_active && <span className="ml-1 text-xs font-semibold text-amber-700">(inactive)</span>}</span>
+              <label key={am.id} className="flex min-w-0 cursor-pointer items-start gap-2 text-sm text-slate-700">
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={form.account_manager_ids.includes(am.id)} onChange={event => toggle('account_manager_ids', am.id, event.target.checked)} />
+                <span className="min-w-0 break-words">{am.name}{!am.is_active && <span className="ml-1 text-xs font-semibold text-amber-700">(inactive)</span>}</span>
               </label>
             ))}
-            {!amChoices.length && <p className="text-xs text-slate-500">{managers.isPending ? 'Loading Account Managers…' : 'No active Account Managers.'}</p>}
+            {!amChoices.length && <p className="text-xs text-slate-500 sm:col-span-2">{managers.isPending ? 'Loading Account Managers…' : 'No active Account Managers.'}</p>}
           </div>
           {errors.account_manager_ids
             ? <p className="text-xs font-semibold text-red-700">{errors.account_manager_ids}</p>
@@ -119,25 +124,28 @@ export function RequestFieldsEditor({ form, setForm, errors, setErrors, showNote
       ) : (
         <fieldset disabled={categories.isPending || !!categories.error} className="space-y-1.5" aria-describedby={`${ids.categories}-hint`} aria-invalid={errors.supplier_category_ids ? true : undefined}>
           <legend className="block text-xs font-bold text-slate-700">Categories</legend>
-          <div className="max-h-40 space-y-2 overflow-y-auto rounded-lg border border-slate-200 p-3">
+          <div className="grid max-h-36 grid-cols-1 gap-x-4 gap-y-2 overflow-y-auto rounded-lg border border-slate-200 p-3 sm:grid-cols-2">
             {categoryChoices.map(category => (
-              <label key={category.id} className="flex items-start gap-2 text-sm text-slate-700">
-                <input type="checkbox" className="mt-0.5" checked={form.supplier_category_ids.includes(category.id)} onChange={event => toggle('supplier_category_ids', category.id, event.target.checked)} />
-                <span className="break-words">{category.name}{!category.is_active && <span className="ml-1 text-xs font-semibold text-amber-700">(inactive)</span>}</span>
+              <label key={category.id} className="flex min-w-0 cursor-pointer items-start gap-2 text-sm text-slate-700">
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={form.supplier_category_ids.includes(category.id)} onChange={event => toggle('supplier_category_ids', category.id, event.target.checked)} />
+                <span className="min-w-0 break-words">{category.name}{!category.is_active && <span className="ml-1 text-xs font-semibold text-amber-700">(inactive)</span>}</span>
               </label>
             ))}
-            {!categoryChoices.length && <p className="text-xs text-slate-500">{categories.isPending ? 'Loading categories…' : 'No active categories.'}</p>}
+            {!categoryChoices.length && <p className="text-xs text-slate-500 sm:col-span-2">{categories.isPending ? 'Loading categories…' : 'No active categories.'}</p>}
           </div>
           {errors.supplier_category_ids
             ? <p className="text-xs font-semibold text-red-700">{errors.supplier_category_ids}</p>
             : <p id={`${ids.categories}-hint`} className="text-xs text-slate-500">{categories.error ? 'Could not load categories.' : 'Optional. Leave blank if unsure; the Admin can choose.'}</p>}
         </fieldset>
       )}
-      {showNotes && (
-        <Field id={ids.notes} label="Notes for Admin" error={errors.notes} hint="Optional, e.g. walk-in repair or case number.">
-          <textarea id={ids.notes} value={form.notes} maxLength={1000} rows={2} className={inputClass} onChange={set('notes')} {...describedBy(ids.notes, errors.notes, 'hint')} />
-        </Field>
-      )}
+      {showNotes ? (
+        <div className="grid items-start gap-4 sm:grid-cols-2">
+          {addressField}
+          <Field id={ids.notes} label="Notes for Admin" error={errors.notes} hint="Optional, e.g. walk-in repair or case number.">
+            <textarea id={ids.notes} value={form.notes} maxLength={1000} rows={2} className={inputClass} onChange={set('notes')} {...describedBy(ids.notes, errors.notes, 'hint')} />
+          </Field>
+        </div>
+      ) : addressField}
     </>
   );
 }
@@ -224,7 +232,7 @@ export default function MasterDataAdditionRequestDialog({ initialEntityType = 'C
 
   const label = entityLabel(form.entity_type).toLowerCase();
   return (
-    <ActionDialog open size="lg" icon={resubmitFrom ? RotateCcw : company ? Building2 : Truck} pending={submit.isPending} error={serverError}
+    <ActionDialog open size="xl" icon={resubmitFrom ? RotateCcw : company ? Building2 : Truck} pending={submit.isPending} error={serverError}
       title={resubmitFrom ? `Resubmit ${label} request` : `Request to add ${label}`}
       description={resubmitFrom
         ? 'Correct the details and send a new request. The rejected request stays in your history.'

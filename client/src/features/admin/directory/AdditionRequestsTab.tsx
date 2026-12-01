@@ -187,7 +187,7 @@ export function ApproveRequestDialog({ request, onClose, onAuditAffected }: { re
   }
 
   return (
-    <ActionDialog open size="lg" icon={CheckCircle2} pending={approve.isPending} error={serverError}
+    <ActionDialog open size="xl" icon={CheckCircle2} pending={approve.isPending} error={serverError}
       title={`Approve ${label.toLowerCase()} request`}
       description={`Requested by ${request.requested_by.name} on ${formatManila(request.created_at)}. Confirm to create the ${label.toLowerCase()} as shown, or adjust the details first.`}
       confirmLabel="Confirm Approve & Create" onConfirm={() => void confirm()} onDismiss={() => onClose()}>
