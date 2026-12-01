@@ -3,8 +3,9 @@ import { usePermissions } from '@/hooks/usePermissions';
 import { isViewOnlyCategory } from '@/utils/moduleAccessRules';
 import { permissionCategory } from '@/utils/permissions';
 import { rmaWorkflowExportFields } from '@/utils/rmaTransport';
-import { selectableStatuses, manilaToday, isPriorityLocked, PRIORITY_LOCKED_NOTE } from '@/utils/recordLifecycle';
+import { selectableStatuses, manilaToday, isPriorityLocked, priorityLockedNote } from '@/utils/recordLifecycle';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Plus,
   Search,
@@ -97,6 +98,36 @@ const outputLineIcon = (message: string) => {
   return <Send className="w-3 h-3 shrink-0" />;
 };
 
+/** Outcome summary of a bulk Apply: structured `items`, plus `message` as one readable combined string. */
+type BulkResult = { ok: boolean; tone: 'success' | 'warning' | 'error' | 'info'; items: string[]; message: string; conflictCount?: number };
+/** Post-conflict guidance, worded by whether the list refresh actually succeeded. */
+const refreshGuidance = (refreshed: boolean, count: number) => {
+  const them = count === 1 ? 'it' : 'them';
+  return refreshed
+    ? `The list has been refreshed — review the latest values before selecting ${them} again.`
+    : `The list could not be refreshed — use Refresh list, then review the latest values before selecting ${them} again.`;
+};
+/** A row rejected with 409: the token it was sent with, its RMA version (monotonic), and when it was rejected. */
+type ConflictMarker = { key: string; rmaVersion: number | null; at: number };
+/** What a fresh post-conflict fetch confirmed for a row; older cached copies elsewhere stay unselectable. */
+type ConflictFloor = { rejectedKey: string; confirmedKey: string; rmaVersion: number | null };
+/** The write precondition a bulk row was submitted with (RMA version or record edit token). */
+const bulkVersionKey = (record: DeliveryRecord) => record.category === 'RMA' ? `rma:${record.rma_version ?? 0}` : `edit:${record.edit_version ?? ''}`;
+const CONFLICT_STALE_TITLE = 'This record changed in another session. Refresh the list to load its latest values before selecting it again.';
+const BULK_RESULT_TONE: Record<BulkResult['tone'], string> = {
+  success: 'bg-emerald-50 border-emerald-200 text-emerald-800',
+  warning: 'bg-amber-50 border-amber-200 text-amber-900',
+  error: 'bg-red-50 border-red-200 text-red-800',
+  info: 'bg-slate-50 border-slate-200 text-slate-700',
+};
+
+/** Compact priority pill for the RMA Reference cell (the RMA grid keeps its 10 Daily Route Slip columns). */
+const PRIORITY_BADGE: Record<string, { label: string; tone: string }> = {
+  '3 - High': { label: 'High', tone: 'border-rose-200 bg-rose-50 text-rose-700' },
+  '2 - Moderate': { label: 'Moderate', tone: 'border-amber-200 bg-amber-50 text-amber-800' },
+  '1 - Low': { label: 'Low', tone: 'border-slate-200 bg-slate-50 text-slate-600' },
+};
+
 
 
 
@@ -171,7 +202,7 @@ export default function DeliveryRecordsView({
   const [bulkStatus, setBulkStatus] = useState<DeliveryStatus | ''>('');
   const [bulkApplying, setBulkApplying] = useState(false);
   const [bulkPriority, setBulkPriority] = useState<PriorityLevel | ''>('');
-  const [bulkResult, setBulkResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [bulkResult, setBulkResult] = useState<BulkResult | null>(null);
   const [bulkSlipsOpen, setBulkSlipsOpen] = useState(false);
   // Feature 5b: Daily Route Slip (DRR) and Dispatch to Logistics dialogs, opened from the toolbar or the bulk bar.
   const [routeSlipDialog, setRouteSlipDialog] = useState<{ open: boolean; scope?: 'selected' | 'filtered' }>({ open: false });
@@ -403,7 +434,8 @@ export default function DeliveryRecordsView({
     created_by: createdByFilter || undefined,
   } : {};
 
-  const { data: pagedData, isLoading: pagedLoading, isError: pagedError, refetch: retryPage } = usePagedRecordsQuery({
+  const queryClient = useQueryClient();
+  const { data: pagedData, isLoading: pagedLoading, isError: pagedError, refetch: retryPage, dataUpdatedAt: pagedUpdatedAt, isPlaceholderData: pagedIsPlaceholder } = usePagedRecordsQuery({
     category,
     dateSort,
     page: currentPage,
@@ -463,49 +495,147 @@ export default function DeliveryRecordsView({
   const activeRecord = selectedRecord.isError ? undefined : selectedRecord.data;
 
   // Bulk edits retain the version the user selected, including across polling.
-  // Changing the page or filters starts a new selection.
+  // Changing the page or filters starts a new selection; the scope counter lets an Apply that is
+  // still running discard its late selection/summary updates instead of restoring an old selection.
+  const bulkScope = useRef(0);
   useEffect(() => {
+    bulkScope.current += 1;
     bulkSnapshots.current.clear();
     setSelectedBulkIds(new Set());
     setBulkResult(null);
   }, [category, currentPage, pageSize, searchQuery, statusFilter, regionFilter, subregionFilter,
     areaFilter, dateFrom, dateTo, dateSort, amFilter, driverFilter, dashboardFilterId, rmaScope, rmaTypeFilter, rmaMovementFilter, createdByFilter]);
 
+  // Rows rejected with 409 stay unselectable until a list fetch completed after the conflict shows
+  // them, so a slow, failed or cached (placeholder / older page) response can never hand the rejected
+  // precondition back to the next Apply. RMA versions only move forward: an older cached rma_version
+  // never clears the block. A post-conflict fetch returning the same token is accepted too (the 409
+  // had another cause), so the row is never left blocked with no way back.
+  const [conflictMarkers, setConflictMarkers] = useState<ReadonlyMap<string, ConflictMarker>>(new Map());
+  const conflictResolved = (record: DeliveryRecord, marker: ConflictMarker) => {
+    if (marker.rmaVersion !== null && (record.rma_version ?? 0) < marker.rmaVersion) return false;
+    if (pagedData) return !pagedIsPlaceholder && pagedUpdatedAt >= marker.at;
+    return bulkVersionKey(record) !== marker.key;
+  };
+  // Once a fresh fetch confirms a row, remember what it confirmed. Other list caches (inactive
+  // filters/pages refetching in the background) may still hold the rejected copy; it stays blocked
+  // there until their own fresh data arrives. Same-token recovery confirms the rejected token itself.
+  const [conflictFloors, setConflictFloors] = useState<ReadonlyMap<string, ConflictFloor>>(new Map());
+  const belowFloor = (record: DeliveryRecord, floor: ConflictFloor) =>
+    (floor.rmaVersion !== null && (record.rma_version ?? 0) < floor.rmaVersion)
+    || (floor.rejectedKey !== floor.confirmedKey && bulkVersionKey(record) === floor.rejectedKey);
+  const isConflictStale = (record: DeliveryRecord) => {
+    const marker = conflictMarkers.get(record.id);
+    if (marker) return !conflictResolved(record, marker);
+    const floor = conflictFloors.get(record.id);
+    return !!floor && belowFloor(record, floor);
+  };
+  useEffect(() => {
+    if (conflictMarkers.size === 0) return;
+    const resolved = displayRecords.filter(record => {
+      const marker = conflictMarkers.get(record.id);
+      return !!marker && conflictResolved(record, marker);
+    });
+    if (resolved.length === 0) return;
+    setConflictFloors(prev => {
+      const next = new Map(prev);
+      for (const record of resolved) {
+        next.set(record.id, {
+          rejectedKey: conflictMarkers.get(record.id)!.key,
+          confirmedKey: bulkVersionKey(record),
+          rmaVersion: record.category === 'RMA' ? record.rma_version ?? 0 : null,
+        });
+      }
+      return next;
+    });
+    setConflictMarkers(prev => {
+      const next = new Map(prev);
+      for (const record of resolved) next.delete(record.id);
+      return next;
+    });
+  }, [displayRecords, conflictMarkers, pagedUpdatedAt, pagedIsPlaceholder]);
+
   // Delivered records keep their Priority, so a bulk Priority never applies to them (TSK-124).
-  const allSelectedPriorityLocked = selectedBulkIds.size > 0 && [...selectedBulkIds].every(id => {
+  const lockedPriorityCount = [...selectedBulkIds].filter(id => {
     const record = bulkSnapshots.current.get(id);
     return !!record && isPriorityLocked(record);
-  });
+  }).length;
+  const allSelectedPriorityLocked = selectedBulkIds.size > 0 && lockedPriorityCount === selectedBulkIds.size;
   const effectiveBulkPriority: PriorityLevel | '' = allSelectedPriorityLocked ? '' : bulkPriority;
+  const lockedNote = priorityLockedNote(category);
+
+  const clearBulkSelection = () => {
+    bulkSnapshots.current.clear();
+    setSelectedBulkIds(new Set());
+    setBulkStatus('');
+    setBulkPriority('');
+  };
+
+  /** Refetch after a conflict and report whether the refreshed list actually loaded. Invalidates every
+   *  record list (not just the page shown when Apply started), so cached pages also reload. */
+  const refreshAfterConflict = async (): Promise<boolean> => {
+    try {
+      if (pagedData) {
+        await queryClient.invalidateQueries({ queryKey: ['records'] });
+        return !queryClient.getQueryCache().findAll({ queryKey: ['records', 'paged'], type: 'active' }).some(query => query.state.status === 'error');
+      }
+      onRefresh?.();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  /** Banner "Refresh list": rerun the refresh and reword the guidance to match its outcome. */
+  const refreshFromBanner = async () => {
+    const ok = await refreshAfterConflict();
+    setBulkResult(prev => {
+      if (!prev?.conflictCount) return prev;
+      const items = prev.items.map(item => item.startsWith('The list ') ? refreshGuidance(ok, prev.conflictCount!) : item);
+      return { ...prev, items, message: items.join(' ') };
+    });
+  };
 
   const handleBulkUpdate = async () => {
     if (selectedBulkIds.size === 0 || bulkApplying ||
       !((canAssignDriver && bulkStatus) || (canEdit && effectiveBulkPriority))) return;
     setBulkApplying(true);
     setBulkResult(null);
+    const scope = bulkScope.current;
+    // Transient failures stay selected with their reviewed snapshot for a one-click retry.
+    // Version conflicts (409) are deselected and the list refreshed, so a retry can never
+    // loop on a stale precondition or overwrite another session's change.
     const failedIds = new Set<string>();
+    const conflicts = new Map<string, ConflictMarker>();
+    let conflictReason = '';
     let firstError = '';
     let savedCount = 0;
+    let statusSaved = 0;
+    let prioritySaved = 0;
+    let statusMatched = 0;
+    let priorityMatched = 0;
     let unchangedCount = 0;
     let lockedCount = 0;
     const ids = [...selectedBulkIds];
     const snapshots = new Map(bulkSnapshots.current);
     try {
       for (const id of ids) {
+        const record = snapshots.get(id);
         try {
-          const record = snapshots.get(id);
           if (!record) throw new Error('The selected record is no longer available. Refresh and try again.');
           const updates: Partial<DeliveryRecord> = {};
           const remarks: string[] = [];
-          if (canAssignDriver && bulkStatus && record.status !== bulkStatus) {
-            if (!selectableStatuses(record, currentUserRole).includes(bulkStatus)) throw new Error("This status transition is not available for the selected record.");
-            updates.status = bulkStatus;
+          const wantsStatus = canAssignDriver && !!bulkStatus;
+          const wantsPriority = canEdit && !!effectiveBulkPriority;
+          if (wantsStatus && record.status !== bulkStatus) {
+            if (!selectableStatuses(record, currentUserRole).includes(bulkStatus as DeliveryStatus)) throw new Error("This status transition is not available for the selected record.");
+            updates.status = bulkStatus as DeliveryStatus;
             remarks.push(`Status set to ${bulkStatus}`);
           }
-          const priorityLocked = canEdit && !!effectiveBulkPriority && isPriorityLocked(record);
+          const priorityLocked = wantsPriority && isPriorityLocked(record);
           if (priorityLocked) lockedCount++;
-          if (canEdit && effectiveBulkPriority && !priorityLocked && record.priority !== effectiveBulkPriority) {
-            updates.priority = effectiveBulkPriority;
+          if (wantsPriority && !priorityLocked && record.priority !== effectiveBulkPriority) {
+            updates.priority = effectiveBulkPriority as PriorityLevel;
             remarks.push(`Priority set to ${effectiveBulkPriority}`);
           }
           if (remarks.length === 0) {
@@ -513,63 +643,102 @@ export default function DeliveryRecordsView({
             continue;
           }
           updates.remarks = remarks.join('; ');
-          if (!updates.status || updates.priority !== undefined) updates.expected_edit_version = record.edit_version;
+          // RMA writes are guarded by rma_version; other categories by the record edit token.
+          // Both come from the snapshot taken at selection, never from a later refetch.
+          if (record.category === 'RMA') updates.expected_version = record.rma_version ?? 0;
+          else if (!updates.status || updates.priority !== undefined) updates.expected_edit_version = record.edit_version;
           await onUpdateRecord(id, updates);
           savedCount++;
+          // Summaries count only the fields this row actually wrote.
+          if (updates.status) statusSaved++; else if (wantsStatus) statusMatched++;
+          if (updates.priority !== undefined) prioritySaved++; else if (wantsPriority && !priorityLocked) priorityMatched++;
         } catch (error) {
-          failedIds.add(id);
-          if (!firstError) firstError = error instanceof Error ? error.message : 'Please try again.';
+          if (record && error instanceof ApiError && error.status === 409) {
+            conflicts.set(id, { key: bulkVersionKey(record), rmaVersion: record.category === 'RMA' ? record.rma_version ?? 0 : null, at: 0 });
+            if (!conflictReason && !/another session/i.test(error.message)) conflictReason = error.message;
+          } else {
+            failedIds.add(id);
+            if (!firstError) firstError = error instanceof Error ? error.message : 'Please try again.';
+          }
         }
       }
-      setSelectedBulkIds(failedIds);
-      const messages: string[] = [];
-      if (savedCount > 0) {
-        const savedRecords = `${savedCount} record${savedCount === 1 ? '' : 's'}`;
-        if (canAssignDriver && bulkStatus && canEdit && effectiveBulkPriority) {
-          messages.push(`Status and priority changes applied to ${savedRecords}.`);
-        } else if (canAssignDriver && bulkStatus) {
-          messages.push(`Status updated for ${savedRecords}.`);
-          if (canEdit) messages.push('Priority kept unchanged.');
-        } else {
-          messages.push(`Priority updated for ${savedRecords}.`);
-          if (canAssignDriver) messages.push('Status kept unchanged.');
-        }
+      if (conflicts.size > 0) {
+        const at = Date.now();
+        setConflictMarkers(prev => new Map([...prev, ...[...conflicts].map(([id, marker]) => [id, { ...marker, at }] as const)]));
       }
-      if (unchangedCount > 0) {
-        messages.push(`${unchangedCount} record${unchangedCount === 1 ? '' : 's'} already matched the selected values.`);
+      // The page or filters changed while this batch ran: the old selection and its summary no
+      // longer apply, so never write them over the new scope. A conflict still refreshes the lists.
+      if (bulkScope.current === scope) {
+        for (const id of [...bulkSnapshots.current.keys()]) if (!failedIds.has(id)) bulkSnapshots.current.delete(id);
+        setSelectedBulkIds(failedIds);
       }
+      const refreshed = conflicts.size > 0 ? await refreshAfterConflict() : true;
+      if (bulkScope.current !== scope) return;
+      if (failedIds.size === 0 && conflicts.size === 0) {
+        setBulkStatus('');
+        setBulkPriority('');
+      }
+      const plural = (n: number) => `${n} record${n === 1 ? '' : 's'}`;
+      const items: string[] = [];
+      if (statusSaved > 0 && prioritySaved > 0 && statusSaved === savedCount && prioritySaved === savedCount) {
+        items.push(`Status and priority changes applied to ${plural(savedCount)}.`);
+      } else {
+        if (statusSaved > 0) items.push(`Status updated for ${plural(statusSaved)}.`);
+        if (prioritySaved > 0) items.push(`Priority updated for ${plural(prioritySaved)}.`);
+      }
+      if (statusMatched > 0) items.push(`${plural(statusMatched)} already had the selected status.`);
+      if (priorityMatched > 0) items.push(`${plural(priorityMatched)} already had the selected priority.`);
+      if (statusSaved > 0 && canEdit && !effectiveBulkPriority) items.push('Priority kept unchanged.');
+      if (prioritySaved > 0 && canAssignDriver && !bulkStatus) items.push('Status kept unchanged.');
+      if (unchangedCount > 0) items.push(`${plural(unchangedCount)} already matched the selected values.`);
       if (lockedCount > 0) {
-        messages.push(`${lockedCount} Delivered record${lockedCount === 1 ? ' was' : 's were'} skipped — ${PRIORITY_LOCKED_NOTE.charAt(0).toLowerCase()}${PRIORITY_LOCKED_NOTE.slice(1)}`);
+        const subject = category === 'RMA'
+          ? `${lockedCount} Complete RMA record${lockedCount === 1 ? ' was' : 's were'}`
+          : `${lockedCount} completed record${lockedCount === 1 ? ' was' : 's were'}`;
+        items.push(`${subject} skipped — ${lockedNote.charAt(0).toLowerCase()}${lockedNote.slice(1)}`);
+      }
+      if (conflicts.size > 0) {
+        const n = conflicts.size;
+        const records = `${n} ${category === 'RMA' ? 'RMA ' : ''}record${n === 1 ? '' : 's'}`;
+        items.push(conflictReason ? `${records} could not be updated: ${conflictReason}` : `${records} changed in another session.`);
+        items.push(refreshGuidance(refreshed, n));
       }
       if (failedIds.size > 0) {
-        messages.push(`${failedIds.size} record${failedIds.size === 1 ? '' : 's'} failed to update and ${failedIds.size === 1 ? 'remains' : 'remain'} selected for retry.`);
-        if (firstError) messages.push(firstError);
+        items.push(`${plural(failedIds.size)} failed to update and ${failedIds.size === 1 ? 'remains' : 'remain'} selected for retry.`);
+        if (firstError) items.push(firstError);
       }
-      setBulkResult({ ok: failedIds.size === 0, message: messages.join(' ') });
+      const problems = failedIds.size + conflicts.size;
+      const tone: BulkResult['tone'] = problems > 0 ? (savedCount > 0 ? 'warning' : 'error') : savedCount > 0 ? 'success' : 'info';
+      setBulkResult({ ok: problems === 0, tone, items, message: items.join(' '), conflictCount: conflicts.size });
     } finally {
       setBulkApplying(false);
     }
   };
 
   const toggleBulkId = (id: string) => {
+    if (bulkApplying) return;
     setSelectedBulkIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) { next.delete(id); bulkSnapshots.current.delete(id); }
       else {
         const record = displayRecords.find(row => row.id === id);
-        if (record) { next.add(id); bulkSnapshots.current.set(id, record); }
+        if (record && !isConflictStale(record)) { next.add(id); bulkSnapshots.current.set(id, record); }
       }
       return next;
     });
   };
 
+  // Rows awaiting a post-conflict refresh are excluded from "select all".
+  const selectableRecords = displayRecords.filter(record => !isConflictStale(record));
+  const allSelectableChecked = selectableRecords.length > 0 && selectableRecords.every(record => selectedBulkIds.has(record.id));
   const toggleAllBulk = () => {
-    if (displayRecords.every(record => selectedBulkIds.has(record.id))) {
+    if (bulkApplying) return;
+    if (allSelectableChecked) {
       bulkSnapshots.current.clear();
       setSelectedBulkIds(new Set());
     } else {
-      bulkSnapshots.current = new Map(displayRecords.map(record => [record.id, record]));
-      setSelectedBulkIds(new Set(displayRecords.map(record => record.id)));
+      bulkSnapshots.current = new Map(selectableRecords.map(record => [record.id, record]));
+      setSelectedBulkIds(new Set(selectableRecords.map(record => record.id)));
     }
   };
 
@@ -832,7 +1001,7 @@ export default function DeliveryRecordsView({
             {showCheckbox && (
               <th className="px-3 py-3">
                 <input type="checkbox" className="rounded cursor-pointer" aria-label="Select all records on this page"
-                  checked={displayRecords.length > 0 && displayRecords.every(record => selectedBulkIds.has(record.id))} onChange={toggleAllBulk} />
+                  checked={allSelectableChecked} disabled={bulkApplying} onChange={toggleAllBulk} />
               </th>
             )}
             <th className="px-3 py-3">Reference</th>
@@ -869,7 +1038,8 @@ export default function DeliveryRecordsView({
                 {showCheckbox && (
                   <td className="px-3 py-3">
                     <input type="checkbox" className="rounded cursor-pointer" aria-label={`Select ${label}`} checked={selectedBulkIds.has(rec.id)}
-                      onClick={e => e.stopPropagation()} onChange={() => toggleBulkId(rec.id)} />
+                      onClick={e => e.stopPropagation()} onChange={() => toggleBulkId(rec.id)}
+                      disabled={bulkApplying || isConflictStale(rec)} title={isConflictStale(rec) ? CONFLICT_STALE_TITLE : undefined} />
                   </td>
                 )}
                 <td className="px-3 py-3 min-w-0">
@@ -882,6 +1052,12 @@ export default function DeliveryRecordsView({
                     <div className="text-[11px] text-slate-500 truncate" title={[rec.case_number ? `Case# ${rec.case_number}` : '', serviceSlip].filter(Boolean).join(' · ')}>
                       {[rec.case_number ? `Case# ${rec.case_number}` : '', serviceSlip].filter(Boolean).join(' · ')}
                     </div>
+                  )}
+                  {PRIORITY_BADGE[rec.priority] && (
+                    <span data-testid="rma-priority-badge" title={`Priority: ${rec.priority}${isPriorityLocked(rec) ? ` · ${lockedNote}` : ''}`}
+                      className={`mt-1 inline-flex items-center rounded-full border px-1.5 py-px text-[10px] font-semibold leading-4 ${PRIORITY_BADGE[rec.priority].tone}`}>
+                      <span className="sr-only">Priority: </span>{PRIORITY_BADGE[rec.priority].label}
+                    </span>
                   )}
                 </td>
                 <td className="px-3 py-3 text-slate-600 tabular-nums">{rec.delivery_date || '—'}</td>
@@ -915,6 +1091,135 @@ export default function DeliveryRecordsView({
     </div>
   );
 
+  // Bulk action bar — Logistics: status / Sales Coordinator & TASS: priority / RMA: slip extraction + daily handoff.
+  // Rendered in flow after the table card (list view only) and pinned with `sticky`, so it centres on the
+  // content column and never covers the last row or the pagination footer once scrolled to the end.
+  const bulkControlClass = 'transition-[transform,background-color,border-color,color] duration-150 ease-out active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white';
+  const bulkSelectClass = `text-xs font-semibold bg-white/10 hover:bg-white/15 border border-white/25 text-white rounded-lg px-2.5 py-1.5 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${bulkControlClass}`;
+  const bulkSecondaryClass = `px-3 py-1.5 bg-white/10 hover:bg-white/20 border border-white/25 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 flex items-center gap-1.5 ${bulkControlClass}`;
+  const bulkDivider = <span aria-hidden="true" className="hidden sm:block h-5 w-px shrink-0 bg-white/15" />;
+  const canApplyBulk = (canAssignDriver && !!bulkStatus) || (canEdit && !!effectiveBulkPriority);
+  const bulkActionBar = selectedBulkIds.size > 0 && showCheckbox && (
+    <div
+      role="region"
+      aria-label="Bulk actions"
+      className="bulk-action-bar-enter sticky bottom-4 z-40 justify-self-center mx-auto w-fit max-w-full rounded-2xl border border-white/10 bg-brand-navy/95 px-3.5 py-2.5 text-white shadow-[0_14px_34px_-8px_rgba(15,23,42,0.45)] backdrop-blur-sm flex flex-wrap items-center justify-center gap-x-3 gap-y-2 print:hidden"
+      id="bulk-action-bar"
+    >
+      {/* Selection */}
+      <div className="flex items-center gap-2">
+        <ListChecks className="w-4 h-4 text-blue-300 shrink-0" aria-hidden="true" />
+        <span className="text-xs sm:text-sm font-semibold tabular-nums text-white" aria-live="polite">{selectedBulkIds.size} selected</span>
+        {canEdit && lockedPriorityCount > 0 && !allSelectedPriorityLocked && (
+          <span id="bulk-priority-locked-count" className="rounded-full border border-amber-300/40 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-amber-100"
+            title={`${lockedPriorityCount} selected record${lockedPriorityCount === 1 ? '' : 's'} will keep ${lockedPriorityCount === 1 ? 'its' : 'their'} priority. ${lockedNote}`}>
+            {lockedPriorityCount} locked
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={clearBulkSelection}
+          disabled={bulkApplying}
+          aria-label="Clear bulk selection"
+          title="Clear bulk selection"
+          className={`p-1 text-white/70 hover:text-white hover:bg-white/10 rounded-md cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${bulkControlClass}`}
+        >
+          <X className="w-4 h-4" aria-hidden="true" />
+        </button>
+      </div>
+      {/* Bulk edit: inputs sit directly beside the Apply that commits them */}
+      {canBulkWrite && (
+        <>
+          {bulkDivider}
+          <div className="flex flex-wrap items-center gap-2">
+            {canAssignDriver && (
+              <div className="flex flex-wrap items-center gap-2" title="Complete deliveries individually with Time In, a saved JPG/PNG photo, Received By, and remarks.">
+                <label htmlFor="bulk-status-select" className="text-xs text-white/75">Set status:</label>
+                <select
+                  id="bulk-status-select"
+                  value={bulkStatus}
+                  onChange={e => setBulkStatus(e.target.value as DeliveryStatus | '')}
+                  disabled={bulkApplying}
+                  className={bulkSelectClass}
+                >
+                  <option value="" className="text-slate-900 bg-white">Keep unchanged</option>
+                  {DELIVERY_STATUSES.filter(s => s !== 'In Transit' && s !== 'Transport Complete' && s !== 'Delivered' && s !== 'Draft' && !(category === 'Deliveries' && s === 'Rescheduled') && [...selectedBulkIds].every(id => { const record = bulkSnapshots.current.get(id); return record && (record.status === s || selectableStatuses(record, currentUserRole).includes(s)); })).map(s => (
+                    <option key={s} value={s} className="text-slate-900 bg-white">{s}</option>
+                  ))}
+                </select>
+                {category === 'Deliveries' && <span className="text-xs text-white/75 max-w-56 leading-tight">Reschedule deliveries one at a time to set each new date.</span>}
+              </div>
+            )}
+            {canEdit && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label htmlFor="bulk-priority-select" className="text-xs text-white/75">Set priority:</label>
+                <select
+                  id="bulk-priority-select"
+                  value={effectiveBulkPriority}
+                  onChange={e => setBulkPriority(e.target.value as PriorityLevel | '')}
+                  disabled={bulkApplying || allSelectedPriorityLocked}
+                  aria-describedby={allSelectedPriorityLocked ? 'bulk-priority-locked-hint' : lockedPriorityCount > 0 ? 'bulk-priority-locked-count' : undefined}
+                  className={bulkSelectClass}
+                >
+                  <option value="" className="text-slate-900 bg-white">Keep unchanged</option>
+                  {(['1 - Low', '2 - Moderate', '3 - High'] as const).map(p => (
+                    <option key={p} value={p} className="text-slate-900 bg-white">{p}</option>
+                  ))}
+                </select>
+                {allSelectedPriorityLocked && <span id="bulk-priority-locked-hint" className="text-xs text-white/75 max-w-56 leading-tight">{lockedNote}</span>}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={handleBulkUpdate}
+              disabled={bulkApplying || !canApplyBulk}
+              className={`px-4 py-1.5 border border-transparent bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold rounded-lg shadow-xs cursor-pointer flex items-center gap-1.5 disabled:cursor-not-allowed disabled:border-white/10 disabled:bg-white/10 disabled:text-white/45 disabled:shadow-none disabled:active:scale-100 ${bulkControlClass}`}
+            >
+              {bulkApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="w-3.5 h-3.5" aria-hidden="true" />} Apply
+            </button>
+          </div>
+        </>
+      )}
+      {/* Batch outputs (RMA) */}
+      {canBulkExtractSlips && (
+        <>
+          {canBulkWrite && bulkDivider}
+          {showDailyHandoff ? (
+            <DailyHandoffControl
+              variant="bulk"
+              canDispatch={canDispatchToLogistics}
+              disabled={bulkApplying}
+              onDispatch={() => setDispatchDialog({ open: true, scope: 'selected' })}
+              onExtractSlips={() => setBulkSlipsOpen(true)}
+              onDailyRouteSlip={() => setRouteSlipDialog({ open: true, scope: 'selected' })}
+            />
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                id="bulk-extract-slips"
+                onClick={() => setBulkSlipsOpen(true)}
+                disabled={bulkApplying}
+                className={bulkSecondaryClass}
+              >
+                <FileStack className="w-3.5 h-3.5" aria-hidden="true" /> Extract Slips (PDF)
+              </button>
+              <button
+                type="button"
+                id="bulk-tass-daily-route-slip"
+                onClick={() => setRouteSlipDialog({ open: true, scope: 'selected' })}
+                disabled={bulkApplying}
+                className={bulkSecondaryClass}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" /> Daily Route Slip (DRR)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   return (
     <div className="space-y-3 print:space-y-2" id={`records-view-${category.toLowerCase().replace(/\s+/g, '-')}`}>
       <DashboardFilterChip
@@ -922,8 +1227,24 @@ export default function DeliveryRecordsView({
         onClear={clearAllFilters}
       />
       {bulkResult && (
-        <div role={bulkResult.ok ? 'status' : 'alert'} className={`rounded-lg border px-4 py-3 text-sm ${bulkResult.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-800'}`}>
-          {bulkResult.message}
+        <div id="bulk-result-banner" data-tone={bulkResult.tone} className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-sm ${BULK_RESULT_TONE[bulkResult.tone]}`}>
+          <p role={bulkResult.ok ? 'status' : 'alert'} className="min-w-0 leading-relaxed">
+            {bulkResult.items.map((item, index) => (
+              <span key={index} data-bulk-result-item className="block sm:inline">{index > 0 && ' '}{item}</span>
+            ))}
+          </p>
+          <div className="flex shrink-0 items-center gap-1">
+            {!!bulkResult.conflictCount && (
+              <button type="button" id="bulk-result-refresh" onClick={() => { void refreshFromBanner(); }}
+                className="rounded-md border border-current/30 px-2 py-0.5 text-xs font-semibold hover:bg-black/5 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current">
+                Refresh list
+              </button>
+            )}
+            <button type="button" onClick={() => setBulkResult(null)} aria-label="Dismiss bulk update summary" title="Dismiss"
+              className="rounded-md p-0.5 opacity-70 hover:opacity-100 hover:bg-black/5 cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-current">
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3 print:hidden" id="records-toolbar">
@@ -1088,105 +1409,6 @@ export default function DeliveryRecordsView({
         </div>
       </div>
 
-      {/* Bulk action bar — Logistics: status / Sales Coordinator: priority / RMA: slip extraction */}
-      {selectedBulkIds.size > 0 && showCheckbox && (
-        <div
-          role="region"
-          aria-label="Bulk actions"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-2rem)] bg-brand-navy text-white rounded-2xl shadow-2xl px-4 py-3 flex flex-wrap items-center justify-center gap-3 print:hidden"
-          id="bulk-action-bar"
-        >
-          <ListChecks className="w-4 h-4 text-blue-300 shrink-0" aria-hidden="true" />
-          <span className="text-sm font-bold text-white">{selectedBulkIds.size} selected</span>
-          {canAssignDriver && (
-            <div className="flex flex-wrap items-center gap-2" title="Complete deliveries individually with Time In, a saved JPG/PNG photo, Received By, and remarks.">
-              <label htmlFor="bulk-status-select" className="text-xs text-white/75">Set status:</label>
-              <select
-                id="bulk-status-select"
-                value={bulkStatus}
-                onChange={e => setBulkStatus(e.target.value as DeliveryStatus | '')}
-                disabled={bulkApplying}
-                className="text-xs font-semibold bg-white/10 border border-white/25 text-white rounded-lg px-2.5 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white cursor-pointer"
-              >
-                <option value="" className="text-slate-900 bg-white">Keep unchanged</option>
-                {DELIVERY_STATUSES.filter(s => s !== 'In Transit' && s !== 'Transport Complete' && s !== 'Delivered' && s !== 'Draft' && !(category === 'Deliveries' && s === 'Rescheduled') && [...selectedBulkIds].every(id => { const record = bulkSnapshots.current.get(id); return record && (record.status === s || selectableStatuses(record, currentUserRole).includes(s)); })).map(s => (
-                  <option key={s} value={s} className="text-slate-900 bg-white">{s}</option>
-                ))}
-              </select>
-              {category === 'Deliveries' && <span className="text-xs text-white/75 max-w-56 leading-tight">Reschedule deliveries one at a time to set each new date.</span>}
-            </div>
-          )}
-          {canEdit && (
-            <div className="flex flex-wrap items-center gap-2">
-              <label htmlFor="bulk-priority-select" className="text-xs text-white/75">Set priority:</label>
-              <select
-                id="bulk-priority-select"
-                value={effectiveBulkPriority}
-                onChange={e => setBulkPriority(e.target.value as PriorityLevel | '')}
-                disabled={bulkApplying || allSelectedPriorityLocked}
-                aria-describedby={allSelectedPriorityLocked ? 'bulk-priority-locked-hint' : undefined}
-                className="text-xs font-semibold bg-white/10 border border-white/25 text-white rounded-lg px-2.5 py-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white cursor-pointer"
-              >
-                <option value="" className="text-slate-900 bg-white">Keep unchanged</option>
-                {(['1 - Low', '2 - Moderate', '3 - High'] as const).map(p => (
-                  <option key={p} value={p} className="text-slate-900 bg-white">{p}</option>
-                ))}
-              </select>
-              {allSelectedPriorityLocked && <span id="bulk-priority-locked-hint" className="text-xs text-white/75 max-w-56 leading-tight">{PRIORITY_LOCKED_NOTE}</span>}
-            </div>
-          )}
-          {canBulkExtractSlips && !showDailyHandoff && (
-            <button
-              type="button"
-              id="bulk-extract-slips"
-              onClick={() => setBulkSlipsOpen(true)}
-              disabled={bulkApplying}
-              className="px-3 py-1.5 bg-white/10 hover:bg-white/20 border border-white/25 text-white text-xs font-semibold rounded-lg transition-all cursor-pointer disabled:opacity-60 flex items-center gap-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-            >
-              <FileStack className="w-3.5 h-3.5" aria-hidden="true" /> Extract Slips (PDF)
-            </button>
-          )}
-          {canBulkExtractSlips && !showDailyHandoff && (
-            <button
-              type="button"
-              id="bulk-tass-daily-route-slip"
-              onClick={() => setRouteSlipDialog({ open: true, scope: 'selected' })}
-              disabled={bulkApplying}
-              className="px-3 py-1.5 bg-white/10 hover:bg-white/20 border border-white/25 text-white text-xs font-semibold rounded-lg transition-all cursor-pointer disabled:opacity-60 flex items-center gap-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" /> Daily Route Slip (DRR)
-            </button>
-          )}
-          {showDailyHandoff && (
-            <DailyHandoffControl
-              variant="bulk"
-              canDispatch={canDispatchToLogistics}
-              disabled={bulkApplying}
-              onDispatch={() => setDispatchDialog({ open: true, scope: 'selected' })}
-              onExtractSlips={() => setBulkSlipsOpen(true)}
-              onDailyRouteSlip={() => setRouteSlipDialog({ open: true, scope: 'selected' })}
-            />
-          )}
-          {canBulkWrite && <button
-            type="button"
-            onClick={handleBulkUpdate}
-            disabled={bulkApplying || !((canAssignDriver && bulkStatus) || (canEdit && effectiveBulkPriority))}
-            className="px-4 py-1.5 bg-brand-blue hover:bg-brand-blue-hover text-white text-xs font-semibold rounded-lg transition-all cursor-pointer disabled:opacity-60 flex items-center gap-1.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          >
-            {bulkApplying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />} Apply
-          </button>}
-          <button
-            type="button"
-            onClick={() => setSelectedBulkIds(new Set())}
-            disabled={bulkApplying}
-            aria-label="Clear bulk selection"
-            title="Clear bulk selection"
-            className="p-1 text-white/70 hover:text-white rounded transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
 
       {canBulkExtractSlips && (
         <BulkRmaSlipsDialog
@@ -1446,7 +1668,7 @@ export default function DeliveryRecordsView({
                           type="checkbox"
                           className="rounded cursor-pointer"
                           aria-label="Select all records on this page"
-                          checked={displayRecords.length > 0 && displayRecords.every(record => selectedBulkIds.has(record.id))}
+                          checked={allSelectableChecked} disabled={bulkApplying}
                           onChange={toggleAllBulk}
                         />
                       </th>
@@ -1487,6 +1709,8 @@ export default function DeliveryRecordsView({
                               checked={selectedBulkIds.has(rec.id)}
                               onClick={e => e.stopPropagation()}
                               onChange={() => toggleBulkId(rec.id)}
+                              disabled={bulkApplying || isConflictStale(rec)}
+                              title={isConflictStale(rec) ? CONFLICT_STALE_TITLE : undefined}
                             />
                           </td>
                         )}
@@ -1532,6 +1756,7 @@ export default function DeliveryRecordsView({
               />
             </div>
           </div >
+          {bulkActionBar}
         </div >
       )
       }
