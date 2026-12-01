@@ -6,11 +6,10 @@ export const ADDITION_REQUEST_RECORD_TYPE = 'MasterDataAdditionRequest';
 export interface NotificationNavigationOptions { role?: string; canAccess?: (screen: string) => boolean }
 
 /** Company/Supplier addition requests (Feature 4b): ADMIN reviews them in the Admin Panel; TASS
- * follows its own requests from RMA or Suppliers. Never treated as a delivery record. */
+ * follows its own requests on My Requests. Never treated as a delivery record. */
 export function additionRequestScreen(options: NotificationNavigationOptions = {}): string {
   if (options.role === 'ADMIN' || options.canAccess?.('admin')) return 'admin';
-  if (options.canAccess?.('rma')) return 'rma';
-  if (options.canAccess?.('suppliers')) return 'suppliers';
+  if (options.canAccess?.('my_requests')) return 'my_requests';
   return 'dashboard';
 }
 

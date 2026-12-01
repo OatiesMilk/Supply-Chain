@@ -21,6 +21,7 @@ import {
   X,
   Banknote,
   PackageSearch,
+  ClipboardList,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { UserRole } from '@/types';
@@ -42,6 +43,8 @@ export interface SidebarProps {
   salesOrdersActiveCount: number;
   accountingActiveCount: number;
   procurementActiveCount: number;
+  /** TASS: pending Company/Supplier addition requests shown on My Requests. */
+  myRequestsPendingCount?: number;
   onRequestAccess?: () => void;
 }
 
@@ -70,6 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   salesOrdersActiveCount,
   accountingActiveCount,
   procurementActiveCount,
+  myRequestsPendingCount = 0,
 }) => {
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches,
@@ -232,10 +236,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     activeCount?: number,
     special = false,
     active = currentScreen === screen,
+    countSuffix = 'active',
   ) => {
     if (!canAccess(screen)) return null;
     const countText = activeCount && activeCount > 0
-      ? (activeCount > 99 ? '99+' : String(activeCount)) + ' active'
+      ? (activeCount > 99 ? '99+' : String(activeCount)) + ' ' + countSuffix
       : '';
     const accessibleLabel = countText ? label + ' · ' + countText : label;
     const badge = activeCount && activeCount > 0 ? (
@@ -351,6 +356,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 items: [
                   renderNavItem('customers', 'Customers', Users),
                   renderNavItem('suppliers', 'Suppliers', Building2),
+                  renderNavItem('my_requests', 'My Requests', ClipboardList, myRequestsPendingCount, false, currentScreen === 'my_requests', 'pending'),
                   renderNavItem('inventory', 'SKU Master', Boxes),
                   renderNavItem('am_directory', 'AM Directory', BookOpen),
                 ].filter(Boolean),

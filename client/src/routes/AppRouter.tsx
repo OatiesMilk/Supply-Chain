@@ -33,6 +33,8 @@ const DataSamplerPage = DATA_SAMPLER_ENABLED ? lazyPage(() => import('@/pages/Da
 const StatisticalReportsPage = lazyPage(() => import('@/pages/StatisticalReportsPage'));
 const AccountManagerDirectoryPage = lazyPage(() => import('@/pages/AccountManagerDirectoryPage'));
 const MainView = lazyPage(() => import('@/pages/MainView'));
+// Owns its own queries, so it never waits on the shared page data.
+const MyRequestsPage = lazyPage(() => import('@/pages/MyRequestsPage'), { gateData: false });
 
 export interface AppRouterProps {
   currentScreen: string;
@@ -62,6 +64,8 @@ export interface AppRouterProps {
   /** Addition request opened from a notification or ?request= link (Feature 4b). */
   selectedAdditionRequestId?: string | null;
   clearSelectedAdditionRequestId?: () => void;
+  /** Bumped on every request navigation (same request again included). */
+  additionRequestNonce?: number;
   handleCreateCustomer: (data: any) => Promise<void>;
   handleCreateSupplier: (data: any) => Promise<void>;
   handleCreateDriver: (data: any) => Promise<void>;
@@ -97,6 +101,7 @@ export const AppRouter: React.FC<AppRouterProps> = ({
   setSelectedProductId,
   selectedAdditionRequestId = null,
   clearSelectedAdditionRequestId = () => {},
+  additionRequestNonce = 0,
   handleCreateCustomer,
   handleCreateSupplier,
   handleCreateDriver,
@@ -149,8 +154,6 @@ export const AppRouter: React.FC<AppRouterProps> = ({
         dashboardFilterId={dashboardFilterId}
         clearDashboardFilter={clearDashboardFilter}
         onRefresh={refreshData}
-        selectedAdditionRequestId={selectedAdditionRequestId}
-        clearSelectedAdditionRequestId={clearSelectedAdditionRequestId}
       />
     );
   }
@@ -209,10 +212,12 @@ export const AppRouter: React.FC<AppRouterProps> = ({
           currentUserRole={currentUserRole}
           currentUserName={currentUserName}
           onCreateSupplier={handleCreateSupplier}
-          selectedAdditionRequestId={selectedAdditionRequestId}
-          clearSelectedAdditionRequestId={clearSelectedAdditionRequestId}
         />
       );
+
+    case 'my_requests':
+      return <MyRequestsPage selectedAdditionRequestId={selectedAdditionRequestId} clearSelectedAdditionRequestId={clearSelectedAdditionRequestId}
+        additionRequestNonce={additionRequestNonce} />;
 
     case 'customers':
       return (

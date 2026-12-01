@@ -17,7 +17,9 @@ import { emptyRequestForm, requestFormErrors, reviewForm, serverFieldErrors, sub
 import { countByStatus, filterRequests } from '../src/features/masterDataRequests/requestDisplay';
 import { approvalChanges } from '../src/features/admin/directory/AdditionRequestsTab';
 import MasterDataAdditionRequestDialog from '../src/features/masterDataRequests/MasterDataAdditionRequestDialog';
-import MyAdditionRequestsModal from '../src/features/masterDataRequests/MyAdditionRequestsModal';
+import MyRequestsView from '../src/features/masterDataRequests/MyRequestsView';
+import { MASTER_DATA_REQUEST_SUMMARY, masterDataRequestsKey } from '../src/api/queries/useMasterDataRequestsQuery';
+import { SEARCH_DEBOUNCE_MS } from '../src/features/masterDataRequests/requestDisplay';
 import AdditionRequestsTab from '../src/features/admin/directory/AdditionRequestsTab';
 
 afterEach(() => { mock.restoreAll(); useAuthStore.getState().setAuthUser(null); });
@@ -59,7 +61,7 @@ const as = (user: ApiUser, screen = 'rma') => { useAuthStore.getState().setAuthU
 
 type Doc = Document;
 async function mounted(element: React.ReactElement, run: (doc: Doc, helpers: { click: (label: string, within?: ParentNode) => Promise<void>; type: (input: Element | null, value: string) => Promise<void>;
-  key: (input: Element | null, key: string) => Promise<void>; settle: () => Promise<void>; client: QueryClient }) => Promise<void>) {
+  key: (input: Element | null, key: string) => Promise<void>; settle: () => Promise<void>; client: QueryClient }) => Promise<void>, seed?: (client: QueryClient) => void, makeClient?: () => QueryClient) {
   const saved = Object.getOwnPropertyDescriptors(globalThis);
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/rma' });
   const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator, Element: dom.window.Element, IS_REACT_ACT_ENVIRONMENT: true };
@@ -68,7 +70,7 @@ async function mounted(element: React.ReactElement, run: (doc: Doc, helpers: { c
   dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const { createRoot } = await import('react-dom/client');
   const root = createRoot(dom.window.document.getElementById('root')!);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = makeClient?.() ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const doc = dom.window.document;
   const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   const click = async (label: string, within: ParentNode = doc) => {
@@ -87,6 +89,7 @@ async function mounted(element: React.ReactElement, run: (doc: Doc, helpers: { c
     await act(async () => { input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })); });
   };
   try {
+    seed?.(client);
     await act(async () => root.render(React.createElement(QueryClientProvider, { client }, element)));
     await settle();
     await run(doc, { click, type, key, settle, client });
@@ -187,13 +190,14 @@ test('V1 permission runtime mirrors the server for every addition-request endpoi
   }
 });
 
-test('addition-request notifications route to the Admin queue or TASS views, never to a record lookup', async () => {
+test('addition-request notifications route to the Admin queue or My Requests, never to a record lookup', async () => {
   let lookups = 0;
   const load = async () => { lookups++; return { category: 'RMA' }; };
   const n = { record_id: 'req-1', record_type: 'MasterDataAdditionRequest' };
   assert.equal(await notificationScreen(n, [], load, { role: 'ADMIN', canAccess: () => true }), 'admin');
-  assert.equal(await notificationScreen(n, [], load, { role: 'TASS', canAccess: screen => screen === 'rma' || screen === 'suppliers' }), 'rma');
-  assert.equal(await notificationScreen(n, [], load, { role: 'TASS', canAccess: screen => screen === 'suppliers' }), 'suppliers');
+  assert.equal(await notificationScreen(n, [], load, { role: 'TASS', canAccess: screen => ['rma', 'suppliers', 'my_requests'].includes(screen) }), 'my_requests');
+  assert.equal(await notificationScreen(n, [], load, { role: 'TASS', canAccess: screen => screen === 'rma' || screen === 'suppliers' }), 'dashboard',
+    'RMA and Suppliers no longer host requests');
   assert.equal(await notificationScreen(n, [], load, { role: 'LOGISTICS', canAccess: () => false }), 'dashboard');
   assert.equal(await notificationScreen(n, [], load), 'dashboard', 'three-argument callers keep working');
   assert.equal(lookups, 0, 'no GET /records/<requestId> is ever made');
@@ -216,11 +220,40 @@ test('the UI store opens a request without selecting a record and syncs ?request
     useUIStore.getState().handleNavigate('dashboard');
     assert.equal(useUIStore.getState().selectedAdditionRequestId, null, 'ordinary navigation clears it');
     const { syncAuthenticatedRoute } = await import('../src/routes/screenRouting');
-    dom.window.history.replaceState({}, '', '/rma?request=req-9');
-    const calls: string[] = [];
-    syncAuthenticatedRoute(new Set(['rma', 'dashboard']), (screen, item) => calls.push(`nav:${screen}:${item ?? ''}`), (screen, id) => calls.push(`req:${screen}:${id}`));
-    assert.deepEqual(calls, ['req:rma:req-9']);
-    useUIStore.getState().handleNavigateAdditionRequest('rma', 'req-2');
+    let calls: string[] = [];
+    const sync = (screens: string[], url: string) => {
+      calls = [];
+      dom.window.history.replaceState({}, '', url);
+      const before = dom.window.history.length;
+      syncAuthenticatedRoute(new Set(screens), (screen, item) => calls.push(`nav:${screen}:${item ?? ''}`), (screen, id) => calls.push(`req:${screen}:${id}`));
+      assert.equal(dom.window.history.length, before, `${url}: rewritten in place, so Back never loops`);
+      return dom.window.location.pathname + dom.window.location.search;
+    };
+    const tass = ['dashboard', 'rma', 'suppliers', 'my_requests'];
+    assert.equal(sync(tass, '/my_requests?request=req-9'), '/my_requests?request=req-9');
+    assert.deepEqual(calls, ['req:my_requests:req-9']);
+    assert.equal(sync(tass, '/rma?request=req-9'), '/my_requests?request=req-9', 'legacy RMA link');
+    assert.deepEqual(calls, ['req:my_requests:req-9']);
+    assert.equal(sync(tass, '/suppliers?request=req%201'), '/my_requests?request=req%201', 'legacy Suppliers link');
+    assert.deepEqual(calls, ['req:my_requests:req 1']);
+    assert.equal(sync(['dashboard', 'my_requests'], '/rma?request=req-9'), '/my_requests?request=req-9', 'even without the RMA screen');
+    assert.equal(sync(tass, '/my-requests?request=req-3'), '/my_requests?request=req-3', 'kebab-case alias');
+    assert.deepEqual(calls, ['req:my_requests:req-3']);
+    assert.equal(sync(tass, '/my-requests'), '/my_requests');
+    assert.deepEqual(calls, ['nav:my_requests:']);
+    // Other roles: the old link opens the screen without a request; My Requests falls back.
+    assert.equal(sync(['dashboard', 'rma'], '/rma?request=req-9'), '/rma');
+    assert.deepEqual(calls, ['nav:rma:']);
+    assert.equal(sync(['dashboard', 'suppliers'], '/my_requests?request=req-9'), '/dashboard');
+    assert.deepEqual(calls, ['nav:dashboard:']);
+    assert.equal(sync(['dashboard'], '/my-requests'), '/dashboard');
+    assert.equal(sync(['admin', 'dashboard'], '/admin?request=req-4'), '/admin?request=req-4');
+    assert.deepEqual(calls, ['req:admin:req-4']);
+    useUIStore.getState().handleNavigateAdditionRequest('my_requests', 'req-2');
+    const pushed = dom.window.history.length;
+    useUIStore.getState().handleNavigateAdditionRequest('my_requests', 'req-2');
+    assert.equal(dom.window.history.length, pushed, 'the same notification twice adds no history entry');
+    assert.equal(useUIStore.getState().selectedAdditionRequestId, 'req-2', 'but selects the request again');
     useUIStore.getState().resetSession();
     assert.equal(useUIStore.getState().selectedAdditionRequestId, null);
   } finally {
@@ -298,34 +331,46 @@ test('supplier request dialog sends supplier fields and categories', async () =>
   });
 });
 
+/** The full page, focused on a notification target like AppRouter passes it. */
+const myRequests = (selectedAdditionRequestId: string | null = null, clearSelectedAdditionRequestId = () => {}) =>
+  React.createElement(MyRequestsView, { selectedAdditionRequestId, clearSelectedAdditionRequestId });
+const listCalls = (getList: { mock: { calls: Array<{ arguments: unknown[] }> } }) =>
+  getList.mock.calls.map(call => call.arguments[0] as MasterDataRequestListParams).filter(params => params.limit !== 1);
+const items = (doc: Doc) => [...doc.querySelectorAll('[aria-label="My addition requests"] > li[data-request-id]')].map(li => li.getAttribute('data-request-id'));
+
 test('My Requests shows outcomes, filters by status and highlights the notified request', async () => {
-  installLegacySession('TASS', 'rma');
+  installLegacySession('TASS', 'my_requests');
   const getList = mock.method(api, 'getMasterDataRequests', serverList([
     request(), request({ id: 'req-2', status: 'APPROVED', name: 'BDO Leasing', created_entity_name: 'BDO Leasing Corp', reviewed_by: { id: 'admin', name: 'System Admin' }, reviewed_at: AT }),
     request({ id: 'req-3', entity_type: 'SUPPLIER', status: 'REJECTED', name: 'Northwind', rejection_reason: 'Use Acme Parts', reviewed_by: { id: 'admin', name: 'System Admin' }, reviewed_at: AT }),
   ]));
   const detail = mock.method(api, 'getMasterDataRequest', async () => { throw new Error('the target is on the loaded page'); });
-  await mounted(React.createElement(MyAdditionRequestsModal, { highlightedRequestId: 'req-3', onClose() {} }), async (doc, { click }) => {
-    assert.deepEqual(getList.mock.calls[0].arguments[0], { status: 'ALL', page: 1, limit: 25 }, 'filtered and paged on the server');
+  const clear = mock.fn();
+  await mounted(myRequests('req-3', clear), async (doc, { click }) => {
+    assert.ok(doc.querySelector('#my-requests-view'));
+    assert.deepEqual(listCalls(getList)[0], { status: 'ALL', entity_type: 'ALL', search: undefined, page: 1, limit: 25 }, 'filtered and paged on the server');
     assert.equal(detail.mock.callCount(), 0, 'no lookup when the target is already loaded');
-    const items = () => [...doc.querySelectorAll('[aria-label="My addition requests"] > li[data-request-id]')].map(li => li.getAttribute('data-request-id'));
-    assert.deepEqual(items(), ['req-1', 'req-2', 'req-3']);
+    assert.equal(clear.mock.callCount(), 0, 'the route target is shown as is, not consumed');
+    assert.deepEqual(items(doc), ['req-1', 'req-2', 'req-3']);
     assert.match(doc.body.textContent!, /Created: BDO Leasing Corp/);
-    assert.match(doc.body.textContent!, /Reason: Use Acme Parts/);
+    assert.match(doc.querySelector('[data-request-id="req-3"]')!.textContent!, /Rejection reason\s*Use Acme Parts/);
     assert.equal(doc.querySelector('[data-request-id="req-3"]')!.getAttribute('aria-current'), 'true');
-    await click('Pending 1'); assert.deepEqual(items(), ['req-1']);
-    assert.equal(getList.mock.calls.at(-1)!.arguments[0].status, 'PENDING');
-    await click('Rejected 1'); assert.deepEqual(items(), ['req-3']);
+    assert.ok(buttons(doc).includes('Request Company / Supplier'), 'primary CTA');
+    await click('Pending 1'); assert.deepEqual(items(doc), ['req-1']);
+    assert.equal(listCalls(getList).at(-1)!.status, 'PENDING');
+    await click('Rejected 1'); assert.deepEqual(items(doc), ['req-3']);
+    await click('Dismiss highlight');
+    assert.equal(clear.mock.callCount(), 1, 'Dismiss clears the route target');
   });
 });
 
 test('My Requests fetches and pins a notified request that is not on the loaded page', async () => {
-  installLegacySession('TASS', 'rma');
+  installLegacySession('TASS', 'my_requests');
   const rows = Array.from({ length: 30 }, (_, i) => request({ id: `req-${i}`, name: `Client ${i}` }));
   mock.method(api, 'getMasterDataRequests', serverList(rows));
   const target = request({ id: 'req-old', name: 'Old Walk-in', status: 'APPROVED', created_entity_name: 'Old Walk-in' });
   const detail = mock.method(api, 'getMasterDataRequest', async () => target);
-  await mounted(React.createElement(MyAdditionRequestsModal, { highlightedRequestId: 'req-old', onClose() {} }), async (doc, { settle }) => {
+  await mounted(myRequests('req-old'), async (doc, { settle }) => {
     await settle();
     assert.equal(detail.mock.callCount(), 1);
     assert.deepEqual(detail.mock.calls[0].arguments, ['req-old']);
@@ -335,6 +380,106 @@ test('My Requests fetches and pins a notified request that is not on the loaded 
     assert.match(first.textContent!, /Opened from notification/);
     assert.match(doc.body.textContent!, /All 30/, 'tab counts are the server\'s, not the loaded rows');
     assert.ok(doc.querySelector('[aria-label="Next page"]'), 'pagination is shown');
+  });
+});
+
+test('My Requests: the entity filter and debounced search are sent to the server; empty results offer Clear filters', async () => {
+  installLegacySession('TASS', 'my_requests');
+  const getList = mock.method(api, 'getMasterDataRequests', async (params: MasterDataRequestListParams = {}) => {
+    const rows = [request(), request({ id: 'req-s', entity_type: 'SUPPLIER', name: 'Northwind' })]
+      .filter(row => !params.search || row.name.toLowerCase().includes(params.search.toLowerCase()));
+    return serverList(rows)(params);
+  });
+  await mounted(myRequests(), async (doc, { type, click }) => {
+    const select = doc.querySelector('select')!;
+    assert.ok(select, 'both directories are readable, so the Type filter is shown');
+    await act(async () => { select.value = 'SUPPLIER'; select.dispatchEvent(new (doc.defaultView as any).Event('change', { bubbles: true })); });
+    await wait(0);
+    assert.equal(listCalls(getList).at(-1)!.entity_type, 'SUPPLIER');
+    assert.deepEqual(items(doc), ['req-s']);
+    const before = listCalls(getList).length;
+    await type(doc.querySelector('input[type="search"]'), 'zzz');
+    assert.equal(listCalls(getList).length, before, 'nothing is sent while typing');
+    // Condition-driven rather than a tight sleep: the debounced read arrives once typing pauses (SEARCH_DEBOUNCE_MS).
+    await waitForCondition(() => listCalls(getList).length > before, { label: `the debounced search (${SEARCH_DEBOUNCE_MS}ms)` });
+    await wait(0);
+    assert.deepEqual(listCalls(getList).at(-1), { status: 'ALL', entity_type: 'SUPPLIER', search: 'zzz', page: 1, limit: 25 });
+    assert.match(doc.body.textContent!, /No requests match these filters/);
+    await click('Clear filters'); await wait(0);
+    assert.deepEqual(items(doc), ['req-1', 'req-s']);
+  });
+  // Company-only TASS: no Type filter and a Company-only CTA.
+  legacyTass(['rma', 'dashboard', 'main'], ['records', 'companies']);
+  mock.method(api, 'getMasterDataRequests', serverList([], { can_submit_company: true, can_submit_supplier: false }));
+  await mounted(myRequests(), async doc => {
+    assert.equal(doc.querySelector('select'), null);
+    assert.ok(buttons(doc).includes('Request Company'));
+    assert.match(doc.body.textContent!, /You have not sent any addition requests yet/);
+    assert.match(doc.body.textContent!, /Send a request/);
+  });
+});
+
+test('My Requests: submitting from the CTA announces the result politely and refreshes the list', async () => {
+  installLegacySession('TASS', 'my_requests');
+  const store: ApiMasterDataAdditionRequest[] = [];
+  const getList = mock.method(api, 'getMasterDataRequests', async (params?: MasterDataRequestListParams) => serverList(store)(params));
+  mock.method(api, 'getAccountManagers', async () => []);
+  mock.method(api, 'submitMasterDataRequest', async (data: any) => { const row = request({ id: 'req-new', name: data.name }); store.push(row); return row; });
+  await mounted(myRequests(), async (doc, { click, type, settle }) => {
+    await click('Request Company / Supplier');
+    const dialog = doc.querySelector('dialog[open]')!;
+    assert.match(dialog.textContent!, /Request to add company/);
+    await type(labelled(doc, 'Company name'), 'Walk-in Client');
+    const before = getList.mock.callCount();
+    await click('Send request', dialog); await settle(); await settle();
+    assert.equal(doc.querySelector('dialog[open]'), null, 'the dialog closed');
+    const live = doc.querySelector('[aria-live="polite"]')!;
+    assert.match(live.textContent!, /Request sent for "Walk-in Client"/);
+    assert.ok(getList.mock.callCount() > before, 'list and badge summary refetched');
+    assert.deepEqual(items(doc), ['req-new']);
+    await click('Dismiss notice');
+    assert.equal(live.textContent, '');
+  });
+});
+
+test('My Requests: Details, then Resubmit a rejected request prefilled, with inactive choices dropped and the reason shown', async () => {
+  installLegacySession('TASS', 'my_requests');
+  const rejected = request({ id: 'req-r', status: 'REJECTED', name: 'Acme Repair', sap_numbers: ['SAP-9'], rejection_reason: 'Add the SAP number of the head office',
+    account_managers: [{ id: 'am-1', name: 'Leanne Pavoreal', is_active: true }, { id: 'am-off', name: 'Retired', is_active: false }],
+    reviewed_by: { id: 'admin', name: 'System Admin' }, reviewed_at: AT });
+  mock.method(api, 'getMasterDataRequests', serverList([rejected, request({ id: 'req-p', name: 'Pending One' })]));
+  mock.method(api, 'getAccountManagers', async () => [{ id: 'am-1', name: 'Leanne Pavoreal', is_active: true }, { id: 'am-off', name: 'Retired', is_active: false }]);
+  const submit = mock.method(api, 'submitMasterDataRequest', async (data: any) => request({ id: 'req-again', name: data.name }));
+  await mounted(myRequests(), async (doc, { click, type, settle }) => {
+    assert.ok(buttons(doc).some(text => text === 'Resubmit'), 'rejected rows offer Resubmit');
+    assert.equal(doc.querySelector('[data-request-id="req-p"]')!.textContent!.includes('Resubmit'), false, 'pending rows do not');
+    await click('Details for Acme Repair');
+    let dialogs = doc.querySelectorAll('dialog[open]');
+    assert.equal(dialogs.length, 1);
+    assert.match(dialogs[0].textContent!, /Add the SAP number of the head office/);
+    await click('Resubmit', dialogs[0]); await settle(); await settle();
+    dialogs = doc.querySelectorAll('dialog[open]');
+    assert.equal(dialogs.length, 1, 'Details closed before the resubmit form opened (never nested)');
+    const dialog = dialogs[0];
+    assert.match(dialog.textContent!, /Resubmit company request/);
+    assert.match(dialog.querySelector('[aria-label="Previous rejection reason"]')!.textContent!, /head office/);
+    assert.match(dialog.textContent!, /One Account Manager from the original request is no longer active and was left out/);
+    assert.equal(dialog.querySelector('[role="radiogroup"]'), null, 'the entity type is fixed');
+    assert.equal((labelled(doc, 'Company name') as HTMLInputElement).value, 'Acme Repair');
+    const sap = labelled(doc, 'SAP number(s)');
+    await type(sap, 'SAP-HQ');
+    await click('Send new request', dialog); await settle(); await settle();
+    assert.deepEqual(submit.mock.calls[0].arguments[0], { entity_type: 'COMPANY', name: 'Acme Repair', sap_numbers: ['SAP-9', 'SAP-HQ'], contact_person: 'Juan', contact_phone: '0917',
+      address: 'Caloocan', account_manager_ids: ['am-1'], notes: 'Walk-in repair' });
+    assert.match(doc.querySelector('[aria-live="polite"]')!.textContent!, /New request sent for "Acme Repair"/);
+  });
+  // Read-only TASS (no RMA write): the outcome is visible but nothing can be sent.
+  legacyTass(['dashboard', 'suppliers', 'main'], ['records', 'companies', 'suppliers']);
+  mock.method(api, 'getMasterDataRequests', serverList([rejected], { can_submit_company: false, can_submit_supplier: false }));
+  await mounted(myRequests(), async (doc, { click }) => {
+    assert.ok(!buttons(doc).some(text => /^(Request|Resubmit)/.test(text)), 'no CTA and no Resubmit');
+    await click('Details for Acme Repair');
+    assert.ok(![...doc.querySelector('dialog[open]')!.querySelectorAll('button')].some(button => button.textContent === 'Resubmit'));
   });
 });
 
@@ -462,6 +607,40 @@ test('RMA form: TASS opens Request to add company under Company Name without los
 // ── QA Run 1 remediation ────────────────────────────────────────────────────
 const wait = (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)); });
 
+/** Wait for JSDOM's async history.back()/forward() to dispatch popstate (listeners registered earlier, such as
+ * route sync, have run by then). Fails fast, and removes its timer and listener on both paths. */
+async function traverseHistory(win: Window, step: () => void, options: { react?: boolean; timeoutMs?: number } = {}) {
+  const { react = false, timeoutMs = 2_000 } = options;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onPopState: (() => void) | undefined;
+  const popped = new Promise<void>((resolve, reject) => {
+    onPopState = () => { clearTimeout(timer); resolve(); };
+    timer = setTimeout(() => { win.removeEventListener('popstate', onPopState!); reject(new Error(`Timed out after ${timeoutMs}ms waiting for popstate`)); }, timeoutMs);
+    win.addEventListener('popstate', onPopState, { once: true });
+  });
+  try {
+    if (react) {
+      await act(async () => { step(); await popped; });
+      await wait(0);
+    } else {
+      step();
+      await popped;
+    }
+  } finally {
+    clearTimeout(timer);
+    if (onPopState) win.removeEventListener('popstate', onPopState);
+  }
+}
+
+/** Poll (inside act, so React effects and queries flush) until a condition holds; fail fast after timeoutMs. */
+async function waitForCondition(condition: () => boolean, { timeoutMs = 2_000, stepMs = 25, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+    await wait(stepMs);
+  }
+}
+
 test('Admin queue: tab counts are the server totals (>500), filters and pages are sent to the server, an off-page target is pinned', async () => {
   installLegacySession('ADMIN', 'admin');
   const pageRows = [request({ id: 'req-1' }), request({ id: 'req-2', name: 'Second Client' })];
@@ -536,97 +715,134 @@ function legacyTass(screens: string[], resources: string[]): ApiUser {
 const buttons = (doc: Doc) => [...doc.querySelectorAll('button')].map(button => button.textContent?.trim() ?? '');
 
 test('LEGACY TASS without an RMA editor screen or without server RMA write sees My Requests but no submit button', async () => {
-  const { default: TassAdditionRequestActions } = await import('../src/features/masterDataRequests/TassAdditionRequestActions');
   legacyTass(['dashboard', 'suppliers'], ['records', 'suppliers']);
   mock.method(api, 'getMasterDataRequests', serverList([], { can_submit_company: false, can_submit_supplier: false }));
-  for (const variant of ['suppliers', 'rma'] as const) {
-    await mounted(React.createElement(TassAdditionRequestActions, { variant }), async doc => {
-      assert.ok(!buttons(doc).some(text => /^Request (Supplier|Company \/ Supplier)/.test(text)), `${variant}: no submit button`);
-      assert.ok(buttons(doc).some(text => text.startsWith('My Requests')), `${variant}: My Requests stays`);
-    });
-  }
+  await mounted(myRequests(), async doc => {
+    assert.ok(doc.querySelector('#my-requests-view'), 'the page renders');
+    assert.ok(!buttons(doc).some(text => /^Request (Company|Supplier)/.test(text)), 'no submit button');
+    assert.match(doc.body.textContent!, /Requests you send will appear here/, 'the empty state never asks a read-only user to create one');
+  });
   // Keeps the RMA screen but the server reports RMA write was revoked (role policy / override).
   legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'suppliers', 'companies']);
-  await mounted(React.createElement(TassAdditionRequestActions, { variant: 'rma' }), async doc => {
+  await mounted(myRequests(), async doc => {
     assert.ok(!buttons(doc).some(text => text.startsWith('Request Company')), 'server capabilities hide the submit button');
-    assert.ok(buttons(doc).some(text => text.startsWith('My Requests')));
   });
   // Same session, server allows: the button appears.
   mock.method(api, 'getMasterDataRequests', serverList([request()]));
-  await mounted(React.createElement(TassAdditionRequestActions, { variant: 'rma' }), async doc => {
-    assert.ok(buttons(doc).some(text => text.startsWith('Request Company / Supplier')));
-    assert.ok(buttons(doc).some(text => /^My Requests\s*1$/.test(text)), 'pending pill comes from the shared summary');
+  await mounted(myRequests(), async doc => {
+    assert.ok(buttons(doc).some(text => text === 'Request Company / Supplier'));
   });
 });
 
-test('V1 TASS on Suppliers without Suppliers write still sees Request Supplier', async () => {
-  const { default: TassAdditionRequestActions } = await import('../src/features/masterDataRequests/TassAdditionRequestActions');
-  as(v1Account('TASS'), 'suppliers');
+test('V1 TASS sees the full CTA from the shared one-row summary; a Suppliers READ deny leaves Company only', async () => {
+  as(v1Account('TASS'), 'my_requests');
   const getList = mock.method(api, 'getMasterDataRequests', serverList([]));
-  await mounted(React.createElement(TassAdditionRequestActions, { variant: 'suppliers' }), async doc => {
-    assert.ok(buttons(doc).some(text => text === 'Request Supplier'));
-    assert.deepEqual(getList.mock.calls[0].arguments[0], { limit: 1 });
+  await mounted(myRequests(), async doc => {
+    assert.ok(buttons(doc).includes('Request Company / Supplier'));
+    assert.ok(getList.mock.calls.some(call => JSON.stringify(call.arguments[0]) === JSON.stringify({ limit: 1 })), 'the shared summary is read');
+    assert.ok(doc.querySelector('select'), 'Type filter');
+  });
+  as(v1Account('TASS', ['RESOURCE:suppliers:READ']), 'my_requests');
+  await mounted(myRequests(), async doc => {
+    assert.ok(buttons(doc).includes('Request Company'));
+    assert.equal(doc.querySelector('select'), null, 'no Type filter with one readable directory');
+  });
+  as(v1Account('TASS', ['CATEGORY:RMA:WRITE']), 'my_requests');
+  await mounted(myRequests(), async doc => {
+    assert.ok(!buttons(doc).some(text => text.startsWith('Request')), 'V1 RMA write is required to submit');
   });
 });
 
-test('a request notification while a supplier detail is open returns to the registry and opens My Requests on it', async () => {
+test('RMA and Suppliers toolbars carry no request actions; My Requests follows the route target: same notification twice, Back/Forward, Dismiss and reload', async () => {
   installLegacySession('TASS', 'suppliers');
   const { default: SuppliersView } = await import('../src/features/suppliers/SuppliersView');
   mock.method(api, 'getMasterDataRequests', serverList([request({ id: 'req-sup-target', entity_type: 'SUPPLIER', name: 'Northwind' })]));
   mock.method(api, 'getSupplierCategories', async () => []);
   mock.method(api, 'getSupplierPickupCounts', async () => []);
-  mock.method(api, 'getPagedRecords', async () => ({ rows: [], total: 0, page: 1, pages: 1, limit: 25 }) as any);
-  const supplier = { id: 'sup-1', name: 'Acme Parts', contact_person: '', email: '', phone: '', address: '', city: '', category: '', categories: [], version: 1,
-    created_by: 'Admin', created_at: AT, modified_by: 'Admin', modified_at: AT };
-  const clear = mock.fn();
+  await mounted(React.createElement(SuppliersView, { suppliers: [], deliveryRecords: [], currentUserRole: 'TASS', onCreateSupplier: async () => {} }), async doc => {
+    assert.ok(!buttons(doc).some(text => /^(Request Supplier|My Requests)/.test(text)), 'Suppliers toolbar is decluttered');
+  });
+  const source = (await import('node:fs')).readFileSync(new URL('../src/features/deliveries/DeliveryRecordsView.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /TassAdditionRequestActions|Request Company \/ Supplier/, 'RMA toolbar is decluttered');
+
+  // The page follows the store target exactly like AppRouter passes it, with real history and route sync.
   const saved = Object.getOwnPropertyDescriptors(globalThis);
-  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/suppliers' });
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/my_requests' });
   const globals = { window: dom.window, document: dom.window.document, navigator: dom.window.navigator, Element: dom.window.Element, IS_REACT_ACT_ENVIRONMENT: true };
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true });
-  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  let scrolls = 0;
+  dom.window.HTMLElement.prototype.scrollIntoView = () => { scrolls++; };
   const { createRoot } = await import('react-dom/client');
+  const { syncAuthenticatedRoute } = await import('../src/routes/screenRouting');
   const root = createRoot(dom.window.document.getElementById('root')!);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const doc = dom.window.document;
-  const render = (selectedAdditionRequestId: string | null) => act(async () => root.render(React.createElement(QueryClientProvider, { client },
-    React.createElement(SuppliersView, { suppliers: [supplier], deliveryRecords: [], currentUserRole: 'TASS', onCreateSupplier: async () => {},
-      selectedAdditionRequestId, clearSelectedAdditionRequestId: clear }))));
+  const store = useUIStore.getState();
+  const sync = () => syncAuthenticatedRoute(new Set(['dashboard', 'my_requests']), store.handleNavigate, store.handleNavigateAdditionRequest);
+  dom.window.addEventListener('popstate', sync);
+  function Connected() {
+    const selected = useUIStore(state => state.selectedAdditionRequestId);
+    const nonce = useUIStore(state => state.additionRequestNonce);
+    const setSelected = useUIStore(state => state.setSelectedAdditionRequestId);
+    return React.createElement(MyRequestsView, { selectedAdditionRequestId: selected, clearSelectedAdditionRequestId: () => setSelected(null), additionRequestNonce: nonce });
+  }
+  const url = () => dom.window.location.pathname + dom.window.location.search;
+  const current = () => doc.querySelector('[aria-current="true"]')?.getAttribute('data-request-id') ?? null;
+  const traverse = (step: () => void) => traverseHistory(dom.window as unknown as Window, step, { react: true });
   try {
-    await render(null); await wait(0);
-    const open = [...doc.querySelectorAll('button')].find(button => button.textContent === 'Acme Parts')!;
-    await act(async () => open.click()); await wait(0);
-    assert.ok(!buttons(doc).includes('Request Supplier'), 'the supplier detail is shown');
-    await render('req-sup-target'); await wait(0); await wait(0);
-    const modal = doc.querySelector('dialog[open]');
-    assert.ok(modal, 'My Requests opened');
-    assert.match(modal!.textContent!, /My addition requests/);
-    assert.equal(doc.querySelector('[data-request-id="req-sup-target"]')!.getAttribute('aria-current'), 'true');
-    assert.equal(clear.mock.callCount(), 1);
-    assert.ok(buttons(doc).includes('Request Supplier'), 'back on the registry');
+    await act(async () => sync()); // plain /my_requests
+    await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Connected))));
+    await wait(0); await wait(0);
+    assert.equal(current(), null);
+    const start = dom.window.history.length;
+    await act(async () => store.handleNavigateAdditionRequest('my_requests', 'req-sup-target')); await wait(0);
+    assert.equal(url(), '/my_requests?request=req-sup-target');
+    assert.equal(dom.window.history.length, start + 1, 'the notification adds one entry');
+    assert.equal(current(), 'req-sup-target');
+    const firstScrolls = scrolls;
+    assert.ok(firstScrolls >= 1, 'scrolled into view');
+    await act(async () => store.handleNavigateAdditionRequest('my_requests', 'req-sup-target')); await wait(0);
+    assert.equal(dom.window.history.length, start + 1, 'the same notification again adds no entry');
+    assert.ok(scrolls > firstScrolls, 'but re-scrolls');
+    assert.equal(current(), 'req-sup-target');
+
+    await traverse(() => dom.window.history.back());
+    assert.equal(url(), '/my_requests');
+    assert.equal(useUIStore.getState().selectedAdditionRequestId, null);
+    assert.equal(current(), null, 'Back to the plain URL clears the highlight');
+    await traverse(() => dom.window.history.forward());
+    assert.equal(url(), '/my_requests?request=req-sup-target');
+    assert.equal(current(), 'req-sup-target', 'Forward restores it');
+
+    const length = dom.window.history.length;
+    await act(async () => doc.querySelector<HTMLButtonElement>('[aria-label="Dismiss highlight"]')!.click()); await wait(0);
+    assert.equal(current(), null, 'dismissed');
+    assert.equal(url(), '/my_requests', '?request= is removed in place');
+    assert.equal(dom.window.history.length, length, 'Dismiss adds no history entry');
+    assert.equal(useUIStore.getState().selectedAdditionRequestId, null);
+    await act(async () => sync()); await wait(0); // a reload re-reads the clean URL
+    assert.equal(current(), null, 'a reload does not bring the dismissed target back');
   } finally {
+    dom.window.removeEventListener('popstate', sync);
     await act(async () => root.unmount()); client.clear(); dom.window.close();
     for (const name of Object.keys(globals)) {
       if (saved[name]) Object.defineProperty(globalThis, name, saved[name]); else Reflect.deleteProperty(globalThis, name);
     }
   }
 });
-
 // ── QA Run 2 remediation ────────────────────────────────────────────────────
 const pagerText = (doc: Doc) => doc.querySelector('[aria-label="Pagination"]')?.textContent?.replace(/\s+/g, ' ').trim() ?? '';
 
-test('LEGACY: an initial summary failure never shows a submit button (toolbar and RMA form)', async () => {
-  const { default: TassAdditionRequestActions } = await import('../src/features/masterDataRequests/TassAdditionRequestActions');
+test('LEGACY: an initial summary failure never shows a submit button (My Requests and RMA form)', async () => {
   const summary = mock.method(api, 'getMasterDataRequests', async () => { throw new ApiError('Service unavailable', 503); });
-  for (const variant of ['rma', 'suppliers'] as const) {
-    legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'companies', 'suppliers']);
-    await mounted(React.createElement(TassAdditionRequestActions, { variant }), async (doc, { settle }) => {
-      await settle(); await settle();
-      assert.ok(summary.mock.callCount() > 0, 'the summary was requested and failed');
-      assert.ok(!buttons(doc).some(text => /^Request (Supplier|Company \/ Supplier)/.test(text)), `${variant}: fails closed`);
-      assert.ok(buttons(doc).some(text => text.startsWith('My Requests')), `${variant}: My Requests stays`);
-    });
-  }
+  legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'companies', 'suppliers']);
+  await mounted(myRequests(), async (doc, { settle }) => {
+    await settle(); await settle();
+    assert.ok(summary.mock.callCount() > 0, 'the summary was requested and failed');
+    assert.ok(!buttons(doc).some(text => /^Request (Company|Supplier)/.test(text)), 'fails closed');
+    assert.ok(doc.querySelector('[role="alert"]')!.textContent!.includes('Could not load your requests'), 'the list error offers Retry');
+    assert.ok(buttons(doc).includes('Retry'));
+  });
   legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'companies', 'suppliers']);
   mock.method(api, 'getAccountManagers', async () => []);
   const { default: RecordCreateForm } = await import('../src/features/deliveries/RecordCreateForm');
@@ -658,7 +874,6 @@ test('LEGACY: an initial summary failure never shows a submit button (toolbar an
 });
 
 test('LEGACY: a failed summary refetch hides submit controls despite stale affirmative data, until capabilities return', async () => {
-  const { default: TassAdditionRequestActions } = await import('../src/features/masterDataRequests/TassAdditionRequestActions');
   const { default: RecordCreateForm } = await import('../src/features/deliveries/RecordCreateForm');
   legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'companies', 'suppliers']);
   mock.method(api, 'getAccountManagers', async () => []);
@@ -675,12 +890,12 @@ test('LEGACY: a failed summary refetch hides submit controls despite stale affir
   const root = createRoot(dom.window.document.getElementById('root')!);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const doc = dom.window.document;
-  const summaryEntry = () => client.getQueryCache().findAll({ queryKey: MASTER_DATA_REQUESTS_QUERY_KEY })[0];
+  const summaryKey = masterDataRequestsKey(MASTER_DATA_REQUEST_SUMMARY);
+  const summaryEntry = () => client.getQueryCache().findAll({ queryKey: summaryKey, exact: true })[0];
   const state = () => ({
-    rmaSubmit: buttons(doc).includes('Request Company / Supplier'),
-    supplierSubmit: buttons(doc).includes('Request Supplier'),
+    pageSubmit: buttons(doc).includes('Request Company / Supplier'),
     formTrigger: !!doc.querySelector('#request-company-addition'),
-    myRequests: buttons(doc).filter(text => text.startsWith('My Requests')).length === 2,
+    myRequests: !!doc.querySelector('#my-requests-view'),
   });
   const refetch = async (next: () => Promise<unknown>) => {
     respond = next;
@@ -690,24 +905,23 @@ test('LEGACY: a failed summary refetch hides submit controls despite stale affir
   try {
     // All three consumers share one QueryClient, so they read the same summary cache entry.
     await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(React.Fragment, null,
-      React.createElement(TassAdditionRequestActions, { variant: 'rma' }),
-      React.createElement(TassAdditionRequestActions, { variant: 'suppliers' }),
+      myRequests(),
       React.createElement(RecordCreateForm, { category: 'RMA', categoryLocked: true, companies: [], onSubmit: async data => ({ ...data, id: 'r' } as any), onCancel: () => {} })))));
     await wait(0); await wait(0);
-    assert.equal(client.getQueryCache().findAll({ queryKey: MASTER_DATA_REQUESTS_QUERY_KEY }).length, 1, 'one shared summary entry');
-    assert.deepEqual(state(), { rmaSubmit: true, supplierSubmit: true, formTrigger: true, myRequests: true }, 'A: affirmative success shows submit controls');
+    assert.equal(client.getQueryCache().findAll({ queryKey: summaryKey, exact: true }).length, 1, 'one shared summary entry');
+    assert.deepEqual(state(), { pageSubmit: true, formTrigger: true, myRequests: true }, 'A: affirmative success shows submit controls');
 
     await refetch(async () => { throw new ApiError('Service unavailable', 503); });
     assert.equal(summaryEntry().state.status, 'error', 'B: the refetch failed');
     assert.equal((summaryEntry().state.data as any)?.capabilities?.can_submit_company, true, 'B: TanStack Query keeps the stale affirmative data');
-    assert.deepEqual(state(), { rmaSubmit: false, supplierSubmit: false, formTrigger: false, myRequests: true }, 'B: a failed refetch hides every submit control');
+    assert.deepEqual(state(), { pageSubmit: false, formTrigger: false, myRequests: true }, 'B: a failed refetch hides every submit control');
 
     await refetch(async () => ({ requests: [], counts: { pending: 0, approved: 0, rejected: 0 }, total: 0, page: 1, limit: 1, pages: 1 }));
     assert.equal(summaryEntry().state.status, 'success');
-    assert.deepEqual(state(), { rmaSubmit: false, supplierSubmit: false, formTrigger: false, myRequests: true }, 'C: success without capabilities stays hidden');
+    assert.deepEqual(state(), { pageSubmit: false, formTrigger: false, myRequests: true }, 'C: success without capabilities stays hidden');
 
     await refetch(serverList([]));
-    assert.deepEqual(state(), { rmaSubmit: true, supplierSubmit: true, formTrigger: true, myRequests: true }, 'C: affirmative capabilities restore submit controls');
+    assert.deepEqual(state(), { pageSubmit: true, formTrigger: true, myRequests: true }, 'C: affirmative capabilities restore submit controls');
   } finally {
     await act(async () => root.unmount()); client.clear(); dom.window.close();
     for (const name of Object.keys(globals)) {
@@ -741,17 +955,17 @@ test('Admin queue: approving the only request on page 2 returns to page 1 instea
 });
 
 test('My Requests: a background shrink to one page moves back to page 1', async () => {
-  installLegacySession('TASS', 'rma');
+  installLegacySession('TASS', 'my_requests');
   const store = Array.from({ length: 26 }, (_, i) => request({ id: `mine-${String(i).padStart(2, '0')}`, name: `Mine ${i}` }));
   const getList = mock.method(api, 'getMasterDataRequests', serverList(store));
-  await mounted(React.createElement(MyAdditionRequestsModal, { onClose() {} }), async (doc, { click, settle, client }) => {
+  await mounted(myRequests(), async (doc, { click, settle, client }) => {
     await settle();
     await click('Next page'); await settle();
     assert.ok(doc.querySelector('[data-request-id="mine-25"]'));
     store.splice(25, 1);
     await act(async () => { await client.invalidateQueries({ queryKey: MASTER_DATA_REQUESTS_QUERY_KEY }); });
     await settle(); await settle();
-    assert.equal(getList.mock.calls.at(-1)!.arguments[0]!.page, 1);
+    assert.equal(listCalls(getList).at(-1)!.page, 1);
     assert.ok(doc.querySelector('[data-request-id="mine-00"]'), 'the list is not empty');
     assert.match(pagerText(doc), /1–25 of 25/);
   });
@@ -760,13 +974,13 @@ test('My Requests: a background shrink to one page moves back to page 1', async 
 test('a notification target that later fails to load (404/403) is no longer pinned in either view', async () => {
   const target = request({ id: 'req-stale', name: 'Stale Target' });
   for (const [view, role, failure] of [['admin', 'ADMIN', 404], ['mine', 'TASS', 403]] as const) {
-    installLegacySession(role, view === 'admin' ? 'admin' : 'rma');
+    installLegacySession(role, view === 'admin' ? 'admin' : 'my_requests');
     mock.method(api, 'getMasterDataRequests', serverList([request({ id: 'req-visible', name: 'Visible Client' })]));
     mock.method(api, 'getAccountManagers', async () => []);
     let fail = false;
     mock.method(api, 'getMasterDataRequest', async () => { if (fail) throw new ApiError(failure === 404 ? 'Addition request not found' : 'Forbidden', failure); return target; });
     const element = view === 'admin' ? React.createElement(AdditionRequestsTab, { highlightedRequestId: 'req-stale' })
-      : React.createElement(MyAdditionRequestsModal, { highlightedRequestId: 'req-stale', onClose() {} });
+      : myRequests('req-stale');
     await mounted(element, async (doc, { settle, client }) => {
       await settle(); await settle();
       assert.equal(doc.querySelector('[data-request-id="req-stale"]')!.getAttribute('aria-current'), 'true', `${view}: pinned first`);
@@ -779,5 +993,258 @@ test('a notification target that later fails to load (404/403) is no longer pinn
       assert.ok(doc.querySelector('[data-request-id="req-visible"]'), `${view}: the regular rows remain`);
     });
     mock.restoreAll();
+  }
+});
+
+// ── Code Review Run 1 remediation ───────────────────────────────────────────
+import { ACCOUNT_MANAGERS_QUERY_KEY } from '../src/api/queries/useAccountManagersQuery';
+import { SUPPLIER_CATEGORIES_QUERY_KEY } from '../src/api/queries/useSuppliersQuery';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (error: unknown) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const sendButton = (dialog: Element, label: string) => [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === label)!;
+const submitForm = async (dialog: Element) => {
+  const view = dialog.ownerDocument.defaultView!;
+  // What Enter in a field does: submit the form directly, bypassing the Send button.
+  await act(async () => { dialog.querySelector('form')!.dispatchEvent(new view.Event('submit', { bubbles: true, cancelable: true })); });
+};
+
+const DIRECTORIES = [
+  { entity: 'COMPANY' as const, method: 'getAccountManagers' as const, key: ACCOUNT_MANAGERS_QUERY_KEY, field: 'account_manager_ids', prefill: 'account_managers' as const, label: 'Account Manager' },
+  { entity: 'SUPPLIER' as const, method: 'getSupplierCategories' as const, key: SUPPLIER_CATEGORIES_QUERY_KEY, field: 'supplier_category_ids', prefill: 'supplier_categories' as const, label: 'category' },
+];
+
+test('Resubmit verifies prefilled Account Managers / categories against the latest lookup: cold load, stale cache refresh and lookup failure', async () => {
+  for (const dir of DIRECTORIES) {
+    const choice = (id: string, name: string, is_active: boolean) => ({ id, name, is_active, version: 1 });
+    const rejected = request({ id: `rej-${dir.entity}`, entity_type: dir.entity, status: 'REJECTED', name: 'Resubmitted Name', rejection_reason: 'Fix it',
+      [dir.prefill]: [choice('c-keep', 'Kept Choice', true), choice('c-old', 'Retired Choice', true)] });
+    const submit = mock.method(api, 'submitMasterDataRequest', async (data: any) => request({ id: 'again', name: data.name }));
+    const element = () => React.createElement(MasterDataAdditionRequestDialog, { resubmitFrom: rejected, onClose() {} });
+    installLegacySession('TASS', 'my_requests');
+
+    // 1. Delayed cold load: nothing can be sent until the lookup answers.
+    let pending = deferred<unknown[]>();
+    mock.method(api, dir.method, () => pending.promise as any);
+    await mounted(element(), async (doc, { click, settle }) => {
+      const dialog = doc.querySelector('dialog[open]')!;
+      assert.equal(sendButton(dialog, 'Send new request').disabled, true, `${dir.entity}: Send waits for the lookup`);
+      assert.match(dialog.textContent!, /Checking the/);
+      await submitForm(dialog);
+      assert.equal(submit.mock.callCount(), 0, `${dir.entity}: Enter cannot bypass the wait`);
+      await act(async () => { pending.resolve([choice('c-keep', 'Kept Choice', true), choice('c-old', 'Retired Choice', false)]); }); await settle(); await settle();
+      assert.equal(sendButton(dialog, 'Send new request').disabled, false);
+      assert.match(dialog.textContent!, new RegExp(`One ${dir.label} from the original request is no longer active`));
+      await click('Send new request', dialog); await settle();
+      assert.deepEqual(submit.mock.calls.at(-1)!.arguments[0][dir.field], ['c-keep'], `${dir.entity}: only verified active choices are sent`);
+    });
+
+    // 2. Stale cache says active; the background refresh marks one inactive.
+    pending = deferred<unknown[]>();
+    mock.method(api, dir.method, () => pending.promise as any);
+    await mounted(element(), async (doc, { click, settle }) => {
+      const dialog = doc.querySelector('dialog[open]')!;
+      assert.match(dialog.textContent!, /Retired Choice/, 'the stale cache still lists it');
+      assert.equal(sendButton(dialog, 'Send new request').disabled, true, `${dir.entity}: a refresh in flight is not verified`);
+      await act(async () => { pending.resolve([choice('c-keep', 'Kept Choice', true), choice('c-old', 'Retired Choice', false)]); }); await settle(); await settle();
+      assert.doesNotMatch(dialog.textContent!.replace(/no longer active/, ''), /Retired Choice/, 'the checkbox is gone');
+      assert.equal(sendButton(dialog, 'Send new request').disabled, false);
+      await click('Send new request', dialog); await settle();
+      assert.deepEqual(submit.mock.calls.at(-1)!.arguments[0][dir.field], ['c-keep'], `${dir.entity}: payload matches the visible form`);
+    }, client => client.setQueryData(dir.key, [choice('c-keep', 'Kept Choice', true), choice('c-old', 'Retired Choice', true)], { updatedAt: Date.now() - 3_600_000 }));
+
+    // 3a. Lookup failure, recovered with Retry.
+    let fail = true;
+    mock.method(api, dir.method, async () => { if (fail) throw new ApiError('Service unavailable', 503); return [choice('c-keep', 'Kept Choice', true), choice('c-old', 'Retired Choice', true)]; });
+    await mounted(element(), async (doc, { click, settle }) => {
+      const dialog = doc.querySelector('dialog[open]')!;
+      await settle();
+      const alert = [...dialog.querySelectorAll('[role="alert"]')].find(node => /Could not check/.test(node.textContent!));
+      assert.ok(alert, `${dir.entity}: recovery UI`);
+      assert.equal(sendButton(dialog, 'Send new request').disabled, true);
+      await submitForm(dialog);
+      fail = false;
+      await click('Retry', dialog); await settle(); await settle();
+      assert.equal(sendButton(dialog, 'Send new request').disabled, false, 'Retry verified the selections');
+      await click('Send new request', dialog); await settle();
+      assert.deepEqual(submit.mock.calls.at(-1)!.arguments[0][dir.field], ['c-keep', 'c-old']);
+    });
+
+    // 3b. Lookup keeps failing: remove the unverified selections and send without them.
+    const before = submit.mock.callCount();
+    mock.method(api, dir.method, async () => { throw new ApiError('Service unavailable', 503); });
+    await mounted(element(), async (doc, { click, settle }) => {
+      const dialog = doc.querySelector('dialog[open]')!;
+      await settle();
+      await click('Remove these selections', dialog);
+      assert.equal(sendButton(dialog, 'Send new request').disabled, false);
+      await click('Send new request', dialog); await settle();
+      assert.equal(submit.mock.callCount(), before + 1);
+      assert.deepEqual(submit.mock.calls.at(-1)!.arguments[0][dir.field], []);
+    });
+    mock.restoreAll();
+  }
+});
+
+test('LEGACY: open new-request and resubmit dialogs stop sending when capabilities fail or are denied, keeping the draft', async () => {
+  legacyTass(['rma', 'suppliers', 'dashboard'], ['records', 'companies', 'suppliers']);
+  const rejected = request({ id: 'rej-sup', entity_type: 'SUPPLIER', status: 'REJECTED', name: 'Northwind', rejection_reason: 'Duplicate',
+    reviewed_by: { id: 'admin', name: 'System Admin' }, reviewed_at: AT });
+  let respond: (params?: MasterDataRequestListParams) => Promise<unknown> = serverList([rejected]);
+  mock.method(api, 'getMasterDataRequests', async (params?: MasterDataRequestListParams) => respond(params));
+  mock.method(api, 'getAccountManagers', async () => []);
+  mock.method(api, 'getSupplierCategories', async () => []);
+  const submit = mock.method(api, 'submitMasterDataRequest', async (data: any) => request({ id: `sent-${data.name}`, name: data.name }));
+  const fails = async () => { throw new ApiError('Service unavailable', 503); };
+  const denySupplier = serverList([rejected], { can_submit_company: true, can_submit_supplier: false });
+  await mounted(myRequests(), async (doc, { click, type, settle, client }) => {
+    const refetch = async (next: typeof respond) => {
+      respond = next;
+      await act(async () => { await client.invalidateQueries({ queryKey: MASTER_DATA_REQUESTS_QUERY_KEY }); });
+      await settle(); await settle();
+    };
+    // New request.
+    await click('Request Company / Supplier');
+    const dialog = doc.querySelector('dialog[open]')!;
+    await type(labelled(doc, 'Company name'), 'Draft Client');
+    await refetch(fails);
+    assert.ok(!buttons(doc).includes('Request Company / Supplier'), 'the page CTA is gone');
+    assert.equal(doc.querySelector('dialog[open]'), dialog, 'the dialog stays open');
+    assert.equal(sendButton(dialog, 'Send request').disabled, true, '(a) failed refetch disables Send');
+    assert.match(dialog.textContent!, /not available for your account right now/);
+    await submitForm(dialog);
+    assert.equal(submit.mock.callCount(), 0, 'Enter is refused too');
+    assert.equal((labelled(doc, 'Company name') as HTMLInputElement).value, 'Draft Client', 'the draft is kept');
+    await refetch(serverList([rejected]));
+    assert.equal(sendButton(dialog, 'Send request').disabled, false, 'recovers once the summary succeeds');
+    await click('Supplier', dialog);
+    await refetch(denySupplier);
+    assert.equal(sendButton(dialog, 'Send request').disabled, true, '(b) a revoked type cannot be sent');
+    assert.match(dialog.textContent!, /switch to a type you may still request/);
+    await submitForm(dialog);
+    assert.equal(submit.mock.callCount(), 0);
+    assert.equal((labelled(doc, 'Supplier name') as HTMLInputElement).value, 'Draft Client');
+    await click('Company', dialog);
+    assert.equal(sendButton(dialog, 'Send request').disabled, false, 'the still-allowed type can be sent');
+    await click('Send request', dialog); await settle();
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal(submit.mock.calls[0].arguments[0].entity_type, 'COMPANY');
+
+    // Resubmit.
+    await refetch(serverList([rejected]));
+    await click('Resubmit Northwind');
+    const resubmit = doc.querySelector('dialog[open]')!;
+    assert.match(resubmit.textContent!, /Resubmit supplier request/);
+    await type(labelled(doc, 'Supplier name'), 'Northwind Trading');
+    await refetch(fails);
+    assert.equal(doc.querySelector('dialog[open]'), resubmit);
+    assert.equal(sendButton(resubmit, 'Send new request').disabled, true, '(a) resubmit: failed refetch');
+    await submitForm(resubmit);
+    assert.equal(submit.mock.callCount(), 1);
+    await refetch(denySupplier);
+    assert.equal(sendButton(resubmit, 'Send new request').disabled, true, '(b) resubmit: Supplier denied');
+    await submitForm(resubmit);
+    assert.equal(submit.mock.callCount(), 1);
+    assert.equal((labelled(doc, 'Supplier name') as HTMLInputElement).value, 'Northwind Trading', 'the resubmit draft is kept');
+    await refetch(serverList([rejected]));
+    await click('Send new request', resubmit); await settle();
+    assert.equal(submit.mock.callCount(), 2);
+    assert.deepEqual([submit.mock.calls[1].arguments[0].entity_type, submit.mock.calls[1].arguments[0].name], ['SUPPLIER', 'Northwind Trading']);
+  });
+});
+
+// ── Code Review Run 2 remediation ───────────────────────────────────────────
+import { createQueryClient } from '../src/api/queryClient';
+
+test('Resubmit asks the directory again on open even over a fresh session cache, and omits a choice it reports inactive', async () => {
+  for (const dir of DIRECTORIES) {
+    const choice = (id: string, name: string, is_active: boolean) => ({ id, name, is_active, version: 1 });
+    const rejected = request({ id: `fresh-${dir.entity}`, entity_type: dir.entity, status: 'REJECTED', name: 'Fresh Cache Name', rejection_reason: 'Fix it',
+      [dir.prefill]: [choice('c-keep', 'Kept Choice', true), choice('c-old', 'Deactivated Choice', true)] });
+    installLegacySession('TASS', 'my_requests');
+    const submit = mock.method(api, 'submitMasterDataRequest', async (data: any) => request({ id: 'again', name: data.name }));
+    const pending = deferred<unknown[]>();
+    const lookup = mock.method(api, dir.method, () => pending.promise as any);
+    await mounted(React.createElement(MasterDataAdditionRequestDialog, { resubmitFrom: rejected, onClose() {} }), async (doc, { click, settle, client }) => {
+      const cached = client.getQueryState(dir.key)!;
+      assert.ok(Date.now() - cached.dataUpdatedAt < (dir.entity === 'COMPANY' ? 60_000 : 30_000), `${dir.entity}: the seeded cache is still fresh under session staleTime`);
+      const dialog = doc.querySelector('dialog[open]')!;
+      assert.equal(lookup.mock.callCount(), 1, `${dir.entity}: opening Resubmit runs a fresh lookup`);
+      assert.equal(sendButton(dialog, 'Send new request').disabled, true, `${dir.entity}: Send waits for it`);
+      await submitForm(dialog);
+      assert.equal(submit.mock.callCount(), 0, `${dir.entity}: Enter waits for it`);
+      await act(async () => { pending.resolve([choice('c-keep', 'Kept Choice', true), choice('c-old', 'Deactivated Choice', false)]); }); await settle(); await settle();
+      assert.equal(lookup.mock.callCount(), 1, 'one lookup, not one per observer');
+      assert.equal(sendButton(dialog, 'Send new request').disabled, false);
+      await click('Send new request', dialog); await settle();
+      assert.deepEqual(submit.mock.calls.at(-1)!.arguments[0][dir.field], ['c-keep'], `${dir.entity}: the deactivated choice is not posted`);
+    }, client => client.setQueryData(dir.key, [choice('c-keep', 'Kept Choice', true), choice('c-old', 'Deactivated Choice', true)]), createQueryClient);
+    mock.restoreAll();
+  }
+});
+
+test('route hydration and popstate are history-neutral: alias + extra params and non-canonical encodings never add entries or trap Back', async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const dom = new JSDOM('', { url: 'http://localhost/dashboard' });
+  Object.defineProperty(globalThis, 'window', { value: dom.window, configurable: true });
+  const history = dom.window.history;
+  const pushState = history.pushState.bind(history);
+  let pushes = 0;
+  history.pushState = (...args: Parameters<History['pushState']>) => { pushes++; return pushState(...args); };
+  const { syncAuthenticatedRoute } = await import('../src/routes/screenRouting');
+  const store = useUIStore.getState();
+  // Exactly what App wires: hydration/popstate open requests with { replace: true }.
+  const sync = () => syncAuthenticatedRoute(new Set(['dashboard', 'rma', 'suppliers', 'my_requests']), store.handleNavigate,
+    (screen, id) => store.handleNavigateAdditionRequest(screen, id, { replace: true }));
+  dom.window.addEventListener('popstate', sync);
+  const url = () => dom.window.location.pathname + dom.window.location.search;
+  const traverse = (step: () => void) => traverseHistory(dom.window as unknown as Window, step);
+  /** A link opened from outside the app: a new entry the app itself did not push. */
+  const arrive = (path: string) => { pushState({}, '', path); sync(); };
+  const uuid = '3f2b8c1e-9a4d-4e2f-8b6a-1c2d3e4f5a6b';
+  try {
+    sync();
+    for (const [link, id] of [
+      [`/my-requests?request=${uuid}&utm_source=bookmark`, uuid],
+      [`/my_requests?utm_source=bookmark&request=${uuid}`, uuid],
+      ['/my-requests?request=req+1%2F%CE%B1', 'req 1/α'],
+      ['/my_requests?request=req%201%2f%ce%b1', 'req 1/α'],
+      [`/rma?request=${uuid}&utm_source=mail`, uuid],
+      ['/suppliers?request=req+1%2F%CE%B1', 'req 1/α'],
+    ] as const) {
+      store.handleNavigate('dashboard');
+      const length = history.length;
+      pushes = 0;
+      arrive(link);
+      assert.equal(pushes, 0, `${link}: hydration never pushes`);
+      assert.equal(history.length, length + 1, `${link}: only the arrival itself is an entry`);
+      assert.equal(url(), `/my_requests?request=${encodeURIComponent(id)}`, `${link}: normalized in place`);
+      assert.equal(useUIStore.getState().selectedAdditionRequestId, id);
+      await traverse(() => history.back());
+      assert.equal(url(), '/dashboard', `${link}: Back leaves the request (not trapped)`);
+      assert.equal(useUIStore.getState().currentScreen, 'dashboard');
+      assert.equal(useUIStore.getState().selectedAdditionRequestId, null);
+      await traverse(() => history.forward());
+      assert.equal(url(), `/my_requests?request=${encodeURIComponent(id)}`, 'Forward returns to the normalized entry');
+      assert.equal(useUIStore.getState().selectedAdditionRequestId, id);
+      assert.equal(pushes, 0, `${link}: popstate never pushes`);
+      assert.equal(history.length, length + 1, `${link}: history did not grow`);
+    }
+    // A notification click still adds exactly one entry; Back from it restores the earlier normalized request.
+    const length = history.length;
+    store.handleNavigateAdditionRequest('my_requests', 'req-clicked');
+    assert.equal(history.length, length + 1);
+    await traverse(() => history.back());
+    assert.equal(url(), '/my_requests?request=req%201%2F%CE%B1');
+    assert.equal(useUIStore.getState().selectedAdditionRequestId, 'req 1/α');
+    await traverse(() => history.back());
+    assert.equal(url(), '/dashboard');
+  } finally {
+    dom.window.removeEventListener('popstate', sync);
+    dom.window.close();
+    if (saved) Object.defineProperty(globalThis, 'window', saved); else Reflect.deleteProperty(globalThis, 'window');
   }
 });

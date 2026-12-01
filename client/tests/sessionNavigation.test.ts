@@ -202,3 +202,31 @@ test('permission refresh errors revoke unverifiable local access', async () => {
   assert.equal(useAuthStore.getState().authUser, null);
   assert.equal(window.location.pathname, '/login');
 });
+
+test('direct /my_requests visits: TASS with directory READ lands there; every other role falls back; AppRouter refuses without access', () => {
+  for (const role of ['ADMIN', 'SALES_COORDINATOR', 'LOGISTICS', 'TASS', 'DRIVER'] as const) {
+    let screens = new Set<string>();
+    let canAccess: (screen: string) => boolean = () => false;
+    const account: ApiUser = { ...user(role), resources: role === 'DRIVER' ? [] : ['records', 'companies', 'suppliers'] };
+    function Probe() { ({ effectiveScreens: screens, canAccess } = usePermissions(account)); return null; }
+    renderToString(React.createElement(Probe));
+    for (const path of ['/my_requests', '/my_requests?request=req-1', '/my-requests']) {
+      const browser = browserAt(path);
+      const opened: string[] = [];
+      syncAuthenticatedRoute(screens, useUIStore.getState().handleNavigate, (screen, id) => opened.push(`${screen}:${id}`));
+      const expected = role === 'TASS' ? '/my_requests' : role === 'DRIVER' ? '/driver_dashboard' : '/dashboard';
+      assert.equal(browser.location.pathname, expected, `${role} ${path}`);
+      if (role !== 'TASS') {
+        assert.equal(browser.location.search, '', `${role}: ?request= is dropped`);
+        assert.deepEqual(opened, [], `${role}: no request is opened`);
+      } else if (path.includes('request=')) assert.deepEqual(opened, ['my_requests:req-1']);
+    }
+    const html = renderToString(React.createElement(AppRouter, { currentScreen: 'my_requests', canAccess } as AppRouterProps));
+    if (role !== 'TASS') assert.match(html, /This page is not available for your account/, role);
+  }
+  // A TASS session without directory READ never gets the screen.
+  let screens = new Set<string>();
+  function Probe() { screens = usePermissions(user('TASS')).effectiveScreens; return null; }
+  renderToString(React.createElement(Probe));
+  assert.equal(screens.has('my_requests'), false);
+});
