@@ -30,6 +30,7 @@ export const SCREEN_TITLES: Record<string, string> = {
   transactions: "Transaction Center",
   inventory: "SKU Master",
   am_directory: "Account Manager Directory",
+  my_requests: "My Requests",
   statistical_reports: "Statistical Reports",
   admin: "Admin Panel",
   data_sampler: "Data Sampler",

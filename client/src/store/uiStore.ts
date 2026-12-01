@@ -17,6 +17,8 @@ export interface UIState {
   selectedRecordId: string | null;
   /** Company/Supplier addition request opened from a notification or a ?request= link. Never a record id. */
   selectedAdditionRequestId: string | null;
+  /** Bumped on every request navigation, including the same request again, so its view re-scrolls. */
+  additionRequestNonce: number;
   dashboardFilterId: DashboardFilterId | null;
   outputActionConfigs: Record<OutputActionTrigger, OutputActionConfig>;
 }
@@ -32,8 +34,9 @@ export interface UIActions {
   setSelectedProductId: (id: string | null) => void;
   setSelectedRecordId: (id: string | null) => void;
   setSelectedAdditionRequestId: (id: string | null) => void;
-  /** Open a screen focused on an addition request without touching record or product selection. */
-  handleNavigateAdditionRequest: (screen: string, requestId: string) => void;
+  /** Open a screen focused on an addition request without touching record or product selection.
+   * `replace` rewrites the current history entry (route hydration, popstate) instead of pushing a new one. */
+  handleNavigateAdditionRequest: (screen: string, requestId: string, options?: { replace?: boolean }) => void;
   handleNavigate: (screen: string, item_id?: string, dashboardFilterId?: DashboardFilterId) => void;
   clearDashboardFilter: () => void;
   resetSession: () => void;
@@ -41,6 +44,12 @@ export interface UIActions {
 }
 
 export type UIStore = UIState & UIActions;
+
+/** Compare URLs as the browser stores them, so encoding differences never look like a new destination. */
+function isCurrentPath(targetPath: string): boolean {
+  const target = new URL(targetPath, window.location.href);
+  return target.pathname + target.search === window.location.pathname + window.location.search;
+}
 
 type PersistedUIState = Pick<UIState, 'isSidebarCollapsed' | 'outputActionConfigs'>;
 
@@ -57,6 +66,7 @@ export const useUIStore = create<UIStore>()(
       selectedProductId: null,
       selectedRecordId: null,
       selectedAdditionRequestId: null,
+      additionRequestNonce: 0,
       dashboardFilterId: null,
       outputActionConfigs: DEFAULT_OUTPUT_ACTIONS,
 
@@ -83,10 +93,11 @@ export const useUIStore = create<UIStore>()(
 
       setSelectedAdditionRequestId: (id: string | null) => set({ selectedAdditionRequestId: id }),
 
-      handleNavigateAdditionRequest: (screen: string, requestId: string) => {
+      handleNavigateAdditionRequest: (screen: string, requestId: string, options?: { replace?: boolean }) => {
         const targetPath = `/${screen}?request=${encodeURIComponent(requestId)}`;
-        if (targetPath !== window.location.pathname + window.location.search) {
-          window.history.pushState({ screen, request_id: requestId }, '', targetPath);
+        if (!isCurrentPath(targetPath)) {
+          if (options?.replace) window.history.replaceState({ screen, request_id: requestId }, '', targetPath);
+          else window.history.pushState({ screen, request_id: requestId }, '', targetPath);
         }
         set({
           currentScreen: screen,
@@ -96,6 +107,7 @@ export const useUIStore = create<UIStore>()(
           selectedProductId: null,
           selectedRecordId: null,
           selectedAdditionRequestId: requestId,
+          additionRequestNonce: get().additionRequestNonce + 1,
         });
       },
 
@@ -116,9 +128,7 @@ export const useUIStore = create<UIStore>()(
 
       handleNavigate: (screen: string, item_id?: string, dashboardFilterId?: DashboardFilterId) => {
         const targetPath = `/${screen}${item_id ? `?item=${item_id}` : ''}`;
-        const currentPathWithSearch = window.location.pathname + window.location.search;
-        
-        if (targetPath !== currentPathWithSearch) {
+        if (!isCurrentPath(targetPath)) {
           window.history.pushState({ screen, item_id }, '', targetPath);
         }
 

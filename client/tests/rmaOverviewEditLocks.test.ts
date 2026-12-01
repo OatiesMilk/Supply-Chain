@@ -157,6 +157,8 @@ test('TASS correcting a completed RMA sees a relabelled button, a completed-reco
     await act(async () => ui.button('Correct completed RMA')!.click()); await ui.flush();
     const banner = [...ui.dom.window.document.querySelectorAll('[role="alert"]')].find(el => el.textContent?.includes('You are correcting a completed RMA.'));
     assert.ok(banner, 'the warning banner is shown while correcting');
+    assert.match(ui.dom.window.document.body.textContent!, /Priority is locked after RMA completion\./, 'RMA uses the category-accurate lock note');
+    assert.doesNotMatch(ui.dom.window.document.body.textContent!, /Priority is locked after transport completion\./);
     await act(async () => ui.button('Save correction')!.click()); await ui.flush();
     assert.equal(onUpdateRecord.mock.callCount(), 0, 'an empty reason sends nothing');
     assert.match(ui.dom.window.document.body.textContent!, /A correction reason is required to save changes to a completed RMA\./);

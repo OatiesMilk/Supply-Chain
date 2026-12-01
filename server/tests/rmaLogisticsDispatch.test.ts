@@ -21,11 +21,11 @@ const ISOLATED_PROVIDER_KEYS = [
   'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'AZURE_REDIRECT_URI',
   'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM', 'SMTP_SECURE',
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'SUPABASE_STORAGE_BUCKET', 'SUPABASE_SIGNATURE_BUCKET',
-  'NOTION_API_KEY', 'BILLING_NOTIFICATION_USER_EMAIL',
+  'NOTION_API_KEY', 'BILLING_NOTIFICATION_USER_EMAIL', 'MAIL_PROVIDER',
 ] as const;
 function blankProviderEnv() {
   for (const key of Object.keys(process.env)) {
-    if (/^(AZURE_|SMTP_|SUPABASE_|NOTION_|BILLING_NOTIFICATION_)/.test(key)) process.env[key] = '';
+    if (/^(AZURE_|SMTP_|SUPABASE_|NOTION_|BILLING_NOTIFICATION_|MAIL_PROVIDER$)/.test(key)) process.env[key] = '';
   }
   for (const key of ISOLATED_PROVIDER_KEYS) process.env[key] = '';
 }
@@ -131,7 +131,7 @@ function matches(row: any, where: any): boolean {
 async function fixture(t: TestContext, mode: Mode) {
   const previous = { mode: process.env.PERMISSION_MODE, smtp: process.env.SMTP_HOST, azure: [process.env.AZURE_CLIENT_ID, process.env.AZURE_CLIENT_SECRET, process.env.AZURE_TENANT_ID] };
   process.env.PERMISSION_MODE = mode;
-  process.env.SMTP_HOST = ''; process.env.AZURE_CLIENT_ID = ''; process.env.AZURE_CLIENT_SECRET = ''; process.env.AZURE_TENANT_ID = '';
+  process.env.SMTP_HOST = ''; process.env.AZURE_CLIENT_ID = ''; process.env.AZURE_CLIENT_SECRET = ''; process.env.AZURE_TENANT_ID = ''; process.env.MAIL_PROVIDER = '';
   const account = (id: string, role: PolicyRole, extra: Record<string, any> = {}) => ({
     id, name: extra.name ?? `${role} ${id}`, email: extra.email ?? `${id}@example.test`, role, isActive: extra.isActive ?? true, authorizationRevision: 1n, password: 'x',
     permissions: [], permissionOverrides: (extra.deny ?? []).map((permissionKey: string) => ({ userId: id, permissionKey, effect: 'DENY' })),
@@ -502,7 +502,7 @@ test('Created By filter, creators[] filter option and Status Trail account_manag
 test('provider isolation: app modules load with every provider key blanked, so sendEmail stays on the offline mock', async t => {
   quiet(t);
   const modules = await loadAppModules(); // src/db.ts has already run dotenv.config()
-  for (const key of ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST', 'SUPABASE_URL', 'NOTION_API_KEY']) {
+  for (const key of ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST', 'SUPABASE_URL', 'NOTION_API_KEY', 'MAIL_PROVIDER']) {
     assert.equal(process.env[key], '', `${key} is blank, not rehydrated from server/.env`);
   }
   const smtp = mock.method(nodemailer, 'createTransport', () => { throw new Error('SMTP must not be used'); });

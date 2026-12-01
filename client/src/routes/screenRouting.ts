@@ -43,22 +43,46 @@ export function driverLandingScreen(canAccess: (screen: string) => boolean): str
   return DRIVER_TABS.find(tab => canAccess(tab.screen))?.screen ?? null;
 }
 
-/** `?request=<id>` deep links (Feature 4b) open an addition request; they never select a record. */
+const MY_REQUESTS = 'my_requests';
+/** Screens whose old `?request=<id>` links (before My Requests existed) now open My Requests for TASS. */
+const LEGACY_REQUEST_SCREENS = ['rma', 'suppliers'];
+
+/** `?request=<id>` deep links (Feature 4b) open an addition request; they never select a record.
+ * History-neutral: initial hydration and popstate only ever rewrite the current entry (replaceState), first to
+ * the exact canonical URL the store navigation would build, so the store never pushes a duplicate entry and
+ * Back never lands on a URL that redirects forward again. Only user navigation adds history. */
 export function syncAuthenticatedRoute(screens: Set<string>, navigate: (screen: string, itemId?: string) => void,
   openAdditionRequest?: (screen: string, requestId: string) => void) {
-  const requested = window.location.pathname.substring(1) || 'dashboard';
+  const canonicalize = (path: string, state: Record<string, unknown>) => {
+    if (window.location.pathname + window.location.search !== path) window.history.replaceState(state, '', path);
+  };
+  const openRequest = (screen: string, requestId: string) => {
+    canonicalize(`/${screen}?request=${encodeURIComponent(requestId)}`, { screen, request_id: requestId });
+    openAdditionRequest!(screen, requestId);
+  };
+  const open = (screen: string, itemId?: string) => {
+    canonicalize(`/${screen}${itemId ? `?item=${itemId}` : ''}`, { screen, item_id: itemId });
+    navigate(screen, itemId);
+  };
+  let requested = window.location.pathname.substring(1) || 'dashboard';
+  const params = new URLSearchParams(window.location.search);
+  const requestId = params.get('request');
+  // Friendly kebab-case alias for the canonical snake_case screen key.
+  if (requested === 'my-requests' && screens.has(MY_REQUESTS)) requested = MY_REQUESTS;
+  // Checked before screens.has(requested): a TASS user without RMA still follows an old bookmark.
+  if (requestId && openAdditionRequest && LEGACY_REQUEST_SCREENS.includes(requested) && screens.has(MY_REQUESTS)) {
+    openRequest(MY_REQUESTS, requestId);
+    return;
+  }
   if (screens.has(requested)) {
-    const params = new URLSearchParams(window.location.search);
-    const requestId = params.get('request');
-    if (requestId && openAdditionRequest) openAdditionRequest(requested, requestId);
-    else navigate(requested, params.get('item') || undefined);
+    // Old request links on RMA/Suppliers have no consumer for other roles: open the screen without ?request=.
+    if (requestId && LEGACY_REQUEST_SCREENS.includes(requested)) open(requested);
+    else if (requestId && openAdditionRequest) openRequest(requested, requestId);
+    else open(requested, params.get('item') || undefined);
     return;
   }
   const fallback = screens.has('dashboard') ? 'dashboard' : screens.values().next().value ?? 'no-access';
-  if (fallback) {
-    window.history.replaceState({ screen: fallback }, '', `/${fallback}`);
-    navigate(fallback);
-  }
+  if (fallback) open(fallback);
 }
 
 export function keepLoginRoute() {

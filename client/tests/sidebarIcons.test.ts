@@ -178,3 +178,35 @@ test('Sidebar hides empty nav groups and renders role-adaptive collapsed divider
     }
   }
 });
+
+test('Sidebar shows My Requests under Master Data after Suppliers, with a pending badge and accurate labels', async () => {
+  const props = {
+    currentScreen: 'dashboard', handleNavigate: () => {}, isSidebarCollapsed: false, setIsSidebarCollapsed: () => {},
+    isSidebarOpen: true, setIsSidebarOpen: () => {}, currentUserRole: 'TASS' as any, currentUser: { name: 'Test TASS', initials: 'TT' },
+    deliveriesActiveCount: 0, rmaActiveCount: 4, salesOrdersActiveCount: 0, accountingActiveCount: 0, procurementActiveCount: 0,
+  };
+  const tass = (screen: string) => ['dashboard', 'rma', 'suppliers', 'my_requests'].includes(screen);
+  const html = renderToString(React.createElement(Sidebar, { ...props, canAccess: tass, myRequestsPendingCount: 3 }));
+  const masterData = html.slice(html.indexOf('>Master Data<'));
+  assert.ok(html.indexOf('>Master Data<') > 0, 'Master Data group is shown');
+  assert.ok(masterData.indexOf('>Suppliers<') < masterData.indexOf('>My Requests<'), 'My Requests follows Suppliers');
+  assert.match(html, /aria-label="My Requests · 3 pending"[\s\S]{0,800}lucide-clipboard-list/);
+  assert.match(html, /data-sidebar-tooltip="My Requests · 3 pending"/);
+  assert.match(html, /aria-label="RMA · 4 active"/, 'Operations items still say active');
+
+  const capped = renderToString(React.createElement(Sidebar, { ...props, canAccess: tass, myRequestsPendingCount: 150 }));
+  assert.match(capped, /aria-label="My Requests · 99\+ pending"/);
+  assert.match(capped, />99\+</);
+  const zero = renderToString(React.createElement(Sidebar, { ...props, canAccess: tass }));
+  assert.match(zero, /aria-label="My Requests"/, 'no count without pending requests');
+
+  const active = renderToString(React.createElement(Sidebar, { ...props, currentScreen: 'my_requests', canAccess: tass, myRequestsPendingCount: 1 }));
+  assert.match(active, /aria-label="My Requests · 1 pending"[^>]*class="[^"]*font-semibold/, 'active state on its own screen');
+
+  const other = renderToString(React.createElement(Sidebar, { ...props, canAccess: (screen: string) => screen !== 'my_requests', myRequestsPendingCount: 3 }));
+  assert.ok(!other.includes('My Requests'), 'hidden without canAccess(my_requests)');
+
+  // Collapsed rail: the tooltip carries the same accurate text.
+  const collapsed = renderToString(React.createElement(Sidebar, { ...props, isSidebarCollapsed: true, canAccess: tass, myRequestsPendingCount: 2 }));
+  assert.match(collapsed, /data-sidebar-tooltip="My Requests · 2 pending"/);
+});
