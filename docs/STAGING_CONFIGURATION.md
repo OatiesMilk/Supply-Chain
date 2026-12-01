@@ -78,10 +78,23 @@ local demo/UAT reset commands remain unavailable on hosted staging.
 
 The staging API template leaves Microsoft and SMTP credentials empty. Enabling
 Microsoft SSO requires a specific corporate `AZURE_TENANT_ID` GUID and approved
-client credentials. The current mailer also uses those Azure credentials to
-select Microsoft Graph before SMTP, so review staging mail delivery separately
-before enabling them. With neither Azure nor SMTP configured, email uses the
-existing mock behavior. This change does not add a mail-provider selector.
+client credentials.
+
+`MAIL_PROVIDER` selects the mail transport: `auto` (default when unset or
+blank), `graph`, `smtp` or `mock`. With `auto`, the mailer uses Microsoft
+Graph when all three `AZURE_*` values are set, otherwise SMTP when `SMTP_HOST`
+is set, otherwise the console mock. Because SSO and Graph share the Azure
+credentials, set `MAIL_PROVIDER=mock` or `MAIL_PROVIDER=smtp` to enable
+Microsoft SSO without sending mail through Graph. An explicit `graph` or `smtp`
+whose credentials are missing fails each send with a configuration error, and an
+unsupported value fails sends with a generic configuration error; the mailer never
+falls back to another provider or to the mock, and runtime delivery failures are
+reported as failed. `GET /api/v1/admin/integration-status` uses the same resolver
+and reports `email.method`, `email.provider_setting`, `email.configured` and
+`email.config_error`. Graph sends as the bare mailbox address in `SMTP_FROM`, so
+`Display Name <user@domain>` is accepted; SMTP passes `SMTP_FROM` unchanged.
+Graph delivery additionally requires the Entra `Mail.Send` application
+permission with admin consent, which is configured outside this repository.
 
 Microsoft sign-in requests an account picker. Users can choose a remembered
 corporate account or use another account; choosing an existing session does not

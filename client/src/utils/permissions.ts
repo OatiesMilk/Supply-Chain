@@ -59,6 +59,9 @@ export function permissionSessionKey(user: PermissionSession): string {
   return JSON.stringify([user.id, user.role, user.activeMode ?? 'LEGACY', user.permissionVersion, snapshot?.catalogVersion, snapshot?.rolePolicyRevision, snapshot?.authorizationRevision]);
 }
 
+/** TASS-derived screen, never in the server catalog: the user's own Company/Supplier addition requests. */
+export const MY_REQUESTS_SCREEN = 'my_requests';
+
 export function permissionsFor(user: PermissionSession | null | undefined) {
   const valid = completePermissionSession(user);
   const v1 = valid && user.activeMode === 'V1';
@@ -74,9 +77,12 @@ export function permissionsFor(user: PermissionSession | null | undefined) {
     const caps = user.snapshot!.capabilities[groups[scope]]?.[module];
     return !!caps && caps.read === true && (action === 'READ' || caps.write === true) && caps.actions[action] === true;
   };
-  const canAccess = (screen: string) => can('SCREEN', screen) && !screenRestricted(user!.role, screen)
-    && (!v1 || !CATEGORY_SCREENS[screen] || canCategory(CATEGORY_SCREENS[screen]));
   const canResource = (resource: string, action: PermissionAction = 'READ') => can('RESOURCE', resource, action);
+  // Mirrors the server's readableEntityTypes(): TASS with read access to either directory.
+  const canAccessMyRequests = valid && user.role === 'TASS' && (canResource('companies', 'READ') || canResource('suppliers', 'READ'));
+  const canAccess = (screen: string) => screen === MY_REQUESTS_SCREEN ? canAccessMyRequests
+    : can('SCREEN', screen) && !screenRestricted(user!.role, screen)
+      && (!v1 || !CATEGORY_SCREENS[screen] || canCategory(CATEGORY_SCREENS[screen]));
   const canCategory = (category: string, action: PermissionAction = 'READ') => {
     const module = permissionCategory(category);
     return !!module && canResource('records') && can('CATEGORY', module, action) && !categoryActionRestricted(user!.role, module, action);
@@ -85,6 +91,7 @@ export function permissionsFor(user: PermissionSession | null | undefined) {
     && (!screen || can('SCREEN', screen, action === 'READ' ? 'READ' : 'WRITE'));
   return { valid, v1, can, canAccess, canResource, canCategory, canRecord,
     canWrite: (screen: string) => can('SCREEN', screen, 'WRITE'),
-    effectiveScreens: new Set(valid ? user.effectiveScreens.filter(canAccess) : []),
+    // The derived screen comes last so a default landing never picks it ahead of catalog screens.
+    effectiveScreens: new Set(valid ? [...user.effectiveScreens.filter(canAccess), ...(canAccessMyRequests ? [MY_REQUESTS_SCREEN] : [])] : []),
   };
 }

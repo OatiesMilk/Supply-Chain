@@ -96,7 +96,7 @@ const roots: Record<string, string> = {
   sales_orders: '[id="records-view-sales-orders"]', customers: '#customers-view-container',
   driver: '#drivers-page', driver_board: '#drivers-page', driver_manager: '#drivers-page',
   calendar: '#delivery-calendar-view', am_directory: '#am-directory-view', transactions: '#transaction-center',
-  inventory: '#inventory-view-container', admin: '#admin-panel',
+  inventory: '#inventory-view-container', admin: '#admin-panel', my_requests: '#my-requests-view',
 };
 export async function openScreen(page: Page, screen: string, role: PolicyRole) {
   await page.goto(`/${screen}`);

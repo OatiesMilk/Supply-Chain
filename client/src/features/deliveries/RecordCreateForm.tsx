@@ -18,7 +18,7 @@ import { api, ApiCompany } from '@/api';
 import OutputActionsPanel from '@/features/deliveries/OutputActionsPanel';
 import ComboboxField from '@/components/ComboboxField';
 import MasterDataAdditionRequestDialog from '@/features/masterDataRequests/MasterDataAdditionRequestDialog';
-import { useMasterDataRequestAccess } from '@/features/masterDataRequests/TassAdditionRequestActions';
+import { useMasterDataRequestAccess } from '@/features/masterDataRequests/useMasterDataRequestAccess';
 import { POD_ATTACHMENT_ACCEPT, getPodAttachmentRejection } from '@/utils/attachmentValidation';
 import { selectDemoLocation } from '@/utils/demoLocations';
 import { notify } from '@/utils/notify';
@@ -856,7 +856,7 @@ export default function RecordCreateForm({
         </div>
       </form>
       {requestingCompany && (
-        <MasterDataAdditionRequestDialog allowedTypes={['COMPANY']} initialEntityType="COMPANY" initialName={form.company_id ? '' : form.company_name}
+        <MasterDataAdditionRequestDialog allowedTypes={canRequestCompany ? ['COMPANY'] : []} initialEntityType="COMPANY" initialName={form.company_id ? '' : form.company_name}
           onClose={submitted => { setRequestingCompany(false); if (submitted) setCompanyRequestNotice(`Request sent for "${submitted.name}". You will be notified when an Admin reviews it.`); }} />
       )}
     </div>

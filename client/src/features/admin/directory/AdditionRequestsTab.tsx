@@ -10,7 +10,7 @@ import { RequestFieldsEditor } from '@/features/masterDataRequests/MasterDataAdd
 import { entityLabel, requestFields, requestFormErrors, reviewForm, serverFieldErrors, type RequestForm } from '@/features/masterDataRequests/requestForm';
 import {
   DEFAULT_REQUEST_PAGE_SIZE, EntityBadge, MISSING_TARGET_NOTICE, OpenedFromNotificationPill, REQUEST_PAGE_SIZES, RequestDetails, RequestOutcome, StatusTabs,
-  formatManila, serverStatusCounts, useScrollToHighlight, withPinnedTarget, type StatusTab,
+  SEARCH_DEBOUNCE_MS, formatManila, serverStatusCounts, useScrollToHighlight, withPinnedTarget, type StatusTab,
 } from '@/features/masterDataRequests/requestDisplay';
 import { Field, TableShell, describedBy, inputClass } from './DirectoryParts';
 
@@ -38,8 +38,8 @@ export function approvalChanges(request: ApiMasterDataAdditionRequest, form: Req
 
 const actionClass = 'rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-blue';
 
-/** Search text is sent to the server once typing pauses. */
-export const SEARCH_DEBOUNCE_MS = 250;
+/** Search text is sent to the server once typing pauses (shared with My Requests). */
+export { SEARCH_DEBOUNCE_MS };
 
 /** ADMIN review queue for TASS Company/Supplier addition requests (Feature 4b). Filtered, searched and
  * paged on the server; tab counts are the server's, so they always match the pending badge. */
@@ -187,7 +187,7 @@ export function ApproveRequestDialog({ request, onClose, onAuditAffected }: { re
   }
 
   return (
-    <ActionDialog open size="lg" icon={CheckCircle2} pending={approve.isPending} error={serverError}
+    <ActionDialog open size="xl" icon={CheckCircle2} pending={approve.isPending} error={serverError}
       title={`Approve ${label.toLowerCase()} request`}
       description={`Requested by ${request.requested_by.name} on ${formatManila(request.created_at)}. Confirm to create the ${label.toLowerCase()} as shown, or adjust the details first.`}
       confirmLabel="Confirm Approve & Create" onConfirm={() => void confirm()} onDismiss={() => onClose()}>

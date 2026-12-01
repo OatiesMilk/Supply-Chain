@@ -261,3 +261,34 @@ test('a category screen grant cannot expose a list whose category Read is denied
   assert.equal(permissionsFor(account('ADMIN')).canAccess('procurement_pickup'), true);
   assert.equal(permissionsFor(account('SALES_COORDINATOR')).canAccess('procurement_pickup'), true);
 });
+
+test('My Requests is a TASS-derived screen: directory READ grants it in V1 and LEGACY, never to other roles', async () => {
+  const { assertPermissionRequest } = await import('../src/api/permissionRuntime');
+  const { MY_REQUESTS_SCREEN } = await import('../src/utils/permissions');
+  for (const role of POLICY_ROLES) {
+    const access = permissionsFor(account(role));
+    assert.equal(access.canAccess(MY_REQUESTS_SCREEN), role === 'TASS', `V1 ${role}`);
+    assert.equal(access.effectiveScreens.has(MY_REQUESTS_SCREEN), role === 'TASS', `V1 ${role} navigation`);
+    assert.equal(account(role).effectiveScreens.includes(MY_REQUESTS_SCREEN), false, `${role}: never in the server catalog`);
+    assert.equal(completePermissionSession(account(role)), true, `${role}: the strict session contract is unchanged`);
+  }
+  const tassScreens = [...permissionsFor(account('TASS')).effectiveScreens];
+  assert.equal(tassScreens.at(-1), MY_REQUESTS_SCREEN, 'appended last, so it is never the default landing');
+  assert.equal(permissionsFor(account('TASS', ['CATEGORY:RMA:WRITE'])).canAccess(MY_REQUESTS_SCREEN), true, 'read-only TASS keeps it');
+  assert.equal(permissionsFor(account('TASS', ['RESOURCE:suppliers:READ'])).canAccess(MY_REQUESTS_SCREEN), true, 'company-only TASS');
+  for (const role of ['SALES_COORDINATOR', 'LOGISTICS', 'TASS', 'ADMIN', 'DRIVER'] as const) {
+    const legacy = installLegacySession(role, 'dashboard');
+    assert.equal(permissionsFor(legacy).canAccess(MY_REQUESTS_SCREEN), role === 'TASS', `LEGACY ${role}`);
+  }
+  const legacyTass = (resources: string[]) => permissionsFor({ id: 't', role: 'TASS', effectiveScreens: ['dashboard'], resources, permissionVersion: 'legacy-x' });
+  assert.equal(legacyTass(['suppliers']).canAccess(MY_REQUESTS_SCREEN), true, 'LEGACY supplier-only TASS');
+  assert.equal(legacyTass(['records']).canAccess(MY_REQUESTS_SCREEN), false, 'LEGACY TASS without directory READ');
+  assert.equal(permissionsFor(null).canAccess(MY_REQUESTS_SCREEN), false);
+
+  // The V1 runtime still lets the page and the shell load while on /my_requests.
+  install(account('TASS'), MY_REQUESTS_SCREEN);
+  for (const path of ['/records/active-counts', '/master-data-requests?status=ALL&page=1&limit=25', '/master-data-requests/req-1', '/account-managers', '/suppliers/categories']) {
+    assert.doesNotThrow(() => assertPermissionRequest(path, { method: 'GET' }), path);
+  }
+  assert.doesNotThrow(() => assertPermissionRequest('/master-data-requests', { method: 'POST', body: JSON.stringify({ entity_type: 'COMPANY', name: 'Acme' }) }));
+});

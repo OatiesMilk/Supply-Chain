@@ -22,7 +22,7 @@ interface Props {
 const GLOBAL_SEARCH_SCREEN_LABELS = {
   main: 'All Records', dashboard: 'Dashboard', deliveries: 'Deliveries', rma: 'RMA',
   accounting_collection: 'Accounting Collection', procurement_pickup: 'Procurement Pick-up',
-  sales_orders: 'Sales Orders', customers: 'Customers', suppliers: 'Suppliers',
+  sales_orders: 'Sales Orders', customers: 'Customers', suppliers: 'Suppliers', my_requests: 'My Requests',
   driver: 'Drivers', driver_manager: 'Driver Manager', calendar: 'Delivery Calendar',
   driver_board: 'Driver Board', am_directory: 'Account Managers', transactions: 'Transaction Center',
   inventory: 'Products / SKU Master', statistical_reports: 'Statistical Reports',

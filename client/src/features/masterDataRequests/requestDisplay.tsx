@@ -89,14 +89,22 @@ export function RequestOutcome({ request }: { request: ApiMasterDataAdditionRequ
   );
 }
 
-/** Scroll the highlighted request into view once it is rendered. */
-export function useScrollToHighlight(id: string | null | undefined, ready: boolean) {
+/** Search text is sent to the server once typing pauses (Admin queue and My Requests). */
+export const SEARCH_DEBOUNCE_MS = 250;
+
+export function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/** Scroll the highlighted request into view once it is rendered (instantly when reduced motion is preferred).
+ * `nonce` re-scrolls the same target, e.g. when the same notification is opened again. */
+export function useScrollToHighlight(id: string | null | undefined, ready: boolean, nonce = 0) {
   const ref = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (!id || !ready) return;
     const element = ref.current;
-    if (element && typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  }, [id, ready]);
+    if (element && typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  }, [id, ready, nonce]);
   return ref;
 }
 

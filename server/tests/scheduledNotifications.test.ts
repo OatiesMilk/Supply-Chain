@@ -1,3 +1,5 @@
+// Must stay the first import: blanks provider env before src/db.ts runs dotenv.config().
+import './isolateProviderEnv';
 import assert from 'node:assert/strict';
 import { mock, test, type TestContext } from 'node:test';
 import nodemailer from 'nodemailer';
@@ -16,18 +18,22 @@ function stubEnv(t: TestContext, mode = 'LEGACY') {
     AZURE_CLIENT_ID: process.env.AZURE_CLIENT_ID,
     AZURE_CLIENT_SECRET: process.env.AZURE_CLIENT_SECRET,
     AZURE_TENANT_ID: process.env.AZURE_TENANT_ID,
+    MAIL_PROVIDER: process.env.MAIL_PROVIDER,
   };
-  delete process.env.AZURE_CLIENT_ID;
-  delete process.env.AZURE_CLIENT_SECRET;
-  delete process.env.AZURE_TENANT_ID;
+  // Blank (never delete) so server/.env cannot rehydrate a provider or MAIL_PROVIDER.
+  process.env.AZURE_CLIENT_ID = '';
+  process.env.AZURE_CLIENT_SECRET = '';
+  process.env.AZURE_TENANT_ID = '';
+  process.env.MAIL_PROVIDER = '';
   process.env.PERMISSION_MODE = mode;
   process.env.SMTP_HOST = 'isolated-scheduler.test';
   t.mock.method(console, 'log', () => {});
   t.mock.method(console, 'error', () => {});
   t.after(() => {
     for (const [key, val] of Object.entries(saved)) {
-      if (val === undefined) delete process.env[key];
-      else process.env[key] = val;
+      // Provider keys stay defined (blank) so server/.env can never rehydrate them.
+      if (val === undefined && !/^(AZURE_|SMTP_|SUPABASE_|NOTION_|BILLING_NOTIFICATION_|MAIL_PROVIDER$)/.test(key)) delete process.env[key];
+      else process.env[key] = val ?? '';
     }
   });
 }
@@ -183,7 +189,7 @@ test('Weekly report logs per-recipient outcomes instead of collapsing mixed fail
 
 test('Weekly report logs MOCKED, not SENT, when no mail transport is configured', async (t) => {
   stubEnv(t, 'LEGACY');
-  delete process.env.SMTP_HOST;
+  process.env.SMTP_HOST = '';
   const stub = installStubs(t);
   const createdLogs: any[] = [];
 

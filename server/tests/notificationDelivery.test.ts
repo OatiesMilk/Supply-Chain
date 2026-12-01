@@ -1,3 +1,5 @@
+// Must stay the first import: blanks provider env before src/db.ts runs dotenv.config().
+import './isolateProviderEnv';
 import assert from 'node:assert/strict';
 import { mock, test, type TestContext } from 'node:test';
 import express from 'express';
@@ -23,10 +25,11 @@ const completed = { id: 'collection-1', companyName: 'Test Company', reference: 
   accountManager: 'am', accomplishedByName: 'Driver' };
 
 function fixture(t: TestContext, mode = 'V1') {
-  const env = Object.fromEntries(['PERMISSION_MODE', 'BILLING_NOTIFICATION_USER_EMAIL', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST'].map(key => [key, process.env[key]]));
-  for (const key of ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST']) delete process.env[key];
+  const env = Object.fromEntries(['PERMISSION_MODE', 'BILLING_NOTIFICATION_USER_EMAIL', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST', 'MAIL_PROVIDER'].map(key => [key, process.env[key]]));
+  // Blank (never delete) so server/.env cannot rehydrate a provider or MAIL_PROVIDER.
+  for (const key of ['AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_TENANT_ID', 'SMTP_HOST', 'MAIL_PROVIDER']) process.env[key] = '';
   process.env.PERMISSION_MODE = mode;
-  delete process.env.BILLING_NOTIFICATION_USER_EMAIL;
+  process.env.BILLING_NOTIFICATION_USER_EMAIL = '';
   const logs: any[] = [], sends: mailer.MailMessage[] = [];
   let users = [account('billing'), account('actor', 'ADMIN')];
   let saved = record();
@@ -60,12 +63,12 @@ function fixture(t: TestContext, mode = 'V1') {
   t.after(() => {
     while (restorers.length) restorers.pop()!();
     for (const [key, value] of Object.entries(env)) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      process.env[key] = value ?? '';
     }
   });
   return { logs, sends, setUsers(value: typeof users) { users = value; }, setRecord(value: typeof saved) { saved = value; },
     configureBilling() { process.env.BILLING_NOTIFICATION_USER_EMAIL = 'billing@example.test'; },
-    setResult(value: mailer.SendMethod, success = true) { if (value === 'mock') delete process.env.SMTP_HOST; else process.env.SMTP_HOST = 'isolated-transport.test'; ok = success; }, throwSend() { throwSend = true; } };
+    setResult(value: mailer.SendMethod, success = true) { if (value === 'mock') process.env.SMTP_HOST = ''; else process.env.SMTP_HOST = 'isolated-transport.test'; ok = success; }, throwSend() { throwSend = true; } };
 }
 
 for (const mode of ['LEGACY', 'V1']) {

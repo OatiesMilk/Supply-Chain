@@ -68,12 +68,17 @@ async function fixture() {
   const history = mock.method(api, 'getStatusHistoryCounts', async () => ({} as any));
   mock.method(api, 'getRecordFilterOptions', async () => ({ accountManagers: ['Leanne Pavoreal'], drivers: ['Juan Driver'], areas: ['Caloocan'], creators: ['Abigail Celada', 'Roselyn Arguelles'] }));
   let rows: DeliveryRecord[] = [];
+  const updates: Array<{ id: string } & Partial<DeliveryRecord>> = [];
+  let updateImpl: (id: string, data: Partial<DeliveryRecord>) => Promise<void> = async () => {};
+  const onUpdate = (impl: typeof updateImpl) => { updateImpl = impl; };
+  const setRows = (data: DeliveryRecord[]) => { rows = data; };
   const render = async (category: DeliveryCategory, role: UserRole, data: DeliveryRecord[]) => {
     rows = data;
     await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(RecordsView, {
       category, records: data, companies: [], currentUserRole: role, currentUserName: role,
-      onCreateRecord: async () => { throw new Error('No record creation expected'); }, onUpdateRecord: async () => {},
-      onVerifyCollection: async () => {}, outputActionConfigs: {} as any, onUpdateOutputActionConfig: () => {},
+      onCreateRecord: async () => { throw new Error('No record creation expected'); },
+      onUpdateRecord: async (id: string, data: Partial<DeliveryRecord>) => { updates.push({ id, ...data }); await updateImpl(id, data); },
+      onVerifyCollection: async () => {}, outputActionConfigs: new Proxy({}, { get: () => ({ notifyAM: false, notifyLogistics: false, notifyTASS: false, exportPDF: false, internalOnly: true }) }) as any, onUpdateOutputActionConfig: () => {},
       dashboardFilterId: null, clearDashboardFilter: () => {},
     }))));
     await flush();
@@ -89,7 +94,7 @@ async function fixture() {
     const label = [...scope.querySelectorAll('label')].find(el => el.textContent?.trim() === text) as HTMLLabelElement | undefined;
     return label ? doc.getElementById(label.htmlFor) as HTMLInputElement : undefined;
   };
-  return { dom, doc, render, headers, setValue, labelled, paged, history, flush, close: async () => {
+  return { dom, doc, render, headers, setValue, labelled, paged, history, flush, updates, onUpdate, setRows, client, close: async () => {
     await act(async () => root.unmount()); client.clear(); mock.restoreAll(); dom.window.close();
     for (const name of ['window', 'document', 'navigator', 'Element', 'HTMLElement', 'Node', 'getComputedStyle', 'indexedDB', 'IDBKeyRange', 'requestAnimationFrame', 'IS_REACT_ACT_ENVIRONMENT']) { if (original[name]) Object.defineProperty(globalThis, name, original[name]); else Reflect.deleteProperty(globalThis, name); }
   } };
@@ -523,5 +528,365 @@ test('dispatch form controls use the shared 44px workflow inputs with a visible 
       assert.match(input.className, /focus-visible:outline-2/);
       assert.match(input.closest('label')!.className, /\bmin-h-11\b/, 'radio/checkbox rows are 44px tap targets');
     }
+  } finally { await ui.close(); }
+});
+
+// Bulk action bar redesign + RMA bulk priority (expected_version) fix.
+const bulkRows = () => [
+  record({ id: 'rma-high', rma_reference: 'RTC112526-01', record_no: 'RMA-26-00031', priority: '3 - High', rma_version: 1 }),
+  record({ id: 'rma-print', rma_reference: 'RMA-26-00030', record_no: 'RMA-26-00030', priority: '2 - Moderate', rma_movement: 'INTERNAL_NO_DRIVER', rma_version: 4 }),
+  record({ id: 'rma-done', rma_reference: 'RMA-26-00029', record_no: 'RMA-26-00029', priority: '1 - Low', status: 'Delivered', rma_version: 9 }),
+];
+const rowBox = (doc: Document, id: string) => {
+  const row = [...doc.querySelectorAll('tbody tr')].find(tr => tr.textContent?.includes(id))!;
+  return row.querySelector('input[type="checkbox"]') as HTMLInputElement;
+};
+const bar = (doc: Document) => doc.querySelector('#bulk-action-bar');
+const applyButton = (doc: Document) => [...bar(doc)!.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Apply') as HTMLButtonElement;
+
+test('TASS bulk priority on RMA sends only the eligible row with its rma_version and reports Complete rows accurately', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', bulkRows());
+    for (const ref of ['RTC112526-01', 'RMA-26-00030', 'RMA-26-00029']) { await act(async () => rowBox(ui.doc, ref).click()); await ui.flush(); }
+    assert.match(bar(ui.doc)!.textContent!, /3 selected/);
+    assert.equal(ui.doc.querySelector('#bulk-priority-locked-count')?.textContent?.trim(), '1 locked', 'mixed selection flags the locked row up front');
+    const apply = applyButton(ui.doc);
+    assert.equal(apply.disabled, true, 'Apply waits for a value');
+    assert.ok(apply.compareDocumentPosition(ui.doc.querySelector('#bulk-daily-handoff-menu')!) & ui.dom.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      'Apply sits with the edit controls, before the handoff outputs');
+    assert.ok(ui.doc.querySelector('#bulk-priority-select')!.compareDocumentPosition(apply) & ui.dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.equal(ui.updates.length, 1);
+    assert.equal(ui.updates[0].id, 'rma-print');
+    assert.equal(ui.updates[0].priority, '3 - High');
+    assert.equal(ui.updates[0].expected_version, 4, 'RMA precondition is the reviewed rma_version');
+    assert.equal(ui.updates[0].expected_edit_version, undefined);
+    const banner = ui.doc.querySelector('#bulk-result-banner [role="status"]')!;
+    assert.match(banner.textContent!, /Priority updated for 1 record\./);
+    assert.match(banner.textContent!, /1 record already matched the selected values\./);
+    assert.match(banner.textContent!, /1 Complete RMA record was skipped — priority is locked after RMA completion\./);
+    assert.doesNotMatch(banner.textContent!, /Delivered record/);
+    assert.equal(bar(ui.doc), null, 'every selection resolved');
+    await act(async () => (ui.doc.querySelector('[aria-label="Dismiss bulk update summary"]') as HTMLButtonElement).click());
+    assert.equal(ui.doc.querySelector('#bulk-result-banner'), null);
+  } finally { await ui.close(); }
+});
+
+test('RMA Reference cell shows a compact priority badge without changing the 10 RMA columns', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', bulkRows());
+    const badges = [...ui.doc.querySelectorAll('[data-testid="rma-priority-badge"]')];
+    assert.equal(badges.length, 3);
+    assert.deepEqual(badges.map(b => b.textContent), ['Priority: High', 'Priority: Moderate', 'Priority: Low']);
+    assert.match(badges[2].getAttribute('title')!, /Priority is locked after RMA completion\./);
+    const firstRow = ui.doc.querySelectorAll('tbody tr')[0];
+    assert.ok(firstRow.children[1].contains(badges[0]), 'badge lives in the Reference cell');
+    assert.equal(ui.headers().length, 10);
+  } finally { await ui.close(); }
+});
+
+test('a 409 conflict deselects the row and refreshes the list; a transient failure stays selected for one-click retry', async () => {
+  const ui = await fixture();
+  try {
+    const rows = [
+      record({ id: 'rma-conflict', rma_reference: 'RMA-26-00040', record_no: 'RMA-26-00040', rma_version: 4 }),
+      record({ id: 'rma-ok', rma_reference: 'RMA-26-00041', record_no: 'RMA-26-00041', rma_version: 6 }),
+      record({ id: 'rma-net', rma_reference: 'RMA-26-00043', record_no: 'RMA-26-00043', rma_version: 2 }),
+    ];
+    await ui.render('RMA', 'TASS', rows);
+    ui.onUpdate(async id => {
+      if (id === 'rma-conflict') throw new ApiError('This RMA changed in another session. Reload it before retrying your change.', 409);
+      if (id === 'rma-net') throw new Error('Network unavailable.');
+    });
+    await act(async () => (ui.doc.querySelector('[aria-label="Select all records on this page"]') as HTMLInputElement).click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    const pagedBefore = ui.paged.mock.callCount();
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.deepEqual(ui.updates.map(u => [u.id, u.expected_version]), [['rma-conflict', 4], ['rma-ok', 6], ['rma-net', 2]]);
+    assert.ok(ui.paged.mock.callCount() > pagedBefore, 'the list is refreshed after a conflict');
+    assert.match(bar(ui.doc)!.textContent!, /1 selected/);
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').checked, false, 'conflicted row is deselected');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'a successful post-conflict refresh (here returning the same token) never leaves the row blocked');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00043').checked, true, 'transient failure stays selected');
+    const alert = ui.doc.querySelector('#bulk-result-banner [role="alert"]')!;
+    assert.equal(ui.doc.querySelector('#bulk-result-banner')!.getAttribute('data-tone'), 'warning');
+    assert.match(alert.textContent!, /1 RMA record changed in another session\. The list has been refreshed — review the latest values before selecting it again\./);
+    assert.match(alert.textContent!, /1 record failed to update and remains selected for retry\. Network unavailable\./);
+    assert.doesNotMatch(alert.textContent!, /expected_version/);
+    // Retry: the pending priority is kept, and only the transient failure is resent.
+    ui.onUpdate(async () => {});
+    assert.equal((ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement).value, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.deepEqual(ui.updates.slice(3).map(u => [u.id, u.expected_version]), [['rma-net', 2]]);
+    assert.equal(bar(ui.doc), null);
+  } finally { await ui.close(); }
+});
+
+test('Clear selection resets pending bulk values; the bar hides while a record workspace is open', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', bulkRows());
+    await act(async () => rowBox(ui.doc, 'RMA-26-00030').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => (ui.doc.querySelector('[aria-label="Clear bulk selection"]') as HTMLButtonElement).click()); await ui.flush();
+    assert.equal(bar(ui.doc), null);
+    await act(async () => rowBox(ui.doc, 'RMA-26-00030').click()); await ui.flush();
+    assert.equal((ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement).value, '', 'a new selection starts clean');
+    mock.method(api, 'getRecord', async () => { throw new ApiError('Not available in this test', 500); });
+    const open = ui.doc.querySelector('tbody tr button[title^="Open RMA record"]') as HTMLButtonElement;
+    await act(async () => open.click()); await ui.flush();
+    assert.equal(bar(ui.doc), null, 'no bulk bar floating over the record view');
+  } finally { await ui.close(); }
+});
+
+test('Logistics on RMA keeps export-only bulk actions with no edit group or Apply', async () => {
+  installLegacySession('LOGISTICS', 'rma');
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'Logistics', bulkRows());
+    await act(async () => rowBox(ui.doc, 'RMA-26-00030').click()); await ui.flush();
+    assert.ok(ui.doc.querySelector('#bulk-extract-slips'));
+    assert.ok(ui.doc.querySelector('#bulk-tass-daily-route-slip'));
+    assert.equal(ui.doc.querySelector('#bulk-priority-select'), null);
+    assert.equal(applyButton(ui.doc), undefined);
+    assert.equal(ui.doc.querySelector('#bulk-priority-locked-count'), null);
+  } finally { await ui.close(); }
+});
+
+// Code review run 1 regressions: refresh race, scope changes during Apply, truthful mixed summaries, Create branch.
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void; let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+const page = (rows: DeliveryRecord[]) => ({ rows, total: rows.length, page: 1, limit: 25, hasMore: false, nextCursor: null });
+
+test('after a 409 the rejected row cannot be reselected until the refreshed list shows its new version', async () => {
+  const ui = await fixture();
+  try {
+    const conflict = record({ id: 'rma-conflict', rma_reference: 'RMA-26-00040', record_no: 'RMA-26-00040', rma_version: 4 });
+    await ui.render('RMA', 'TASS', [conflict]);
+    ui.onUpdate(async () => { throw new ApiError('This RMA changed in another session. Reload it before retrying your change.', 409); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    const refresh = deferred<ReturnType<typeof page>>();
+    ui.paged.mock.mockImplementation(() => refresh.promise);
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    // Refresh still in flight: the cached row is visible but cannot be selected, and nothing claims a refresh yet.
+    assert.equal(ui.doc.querySelector('#bulk-result-banner'), null, 'no summary before the refreshed list arrives');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, true);
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    assert.equal(bar(ui.doc), null, 'the stale row was not reselected');
+    refresh.resolve(page([{ ...conflict, rma_version: 5 }])); await ui.flush();
+    assert.match(ui.doc.querySelector('#bulk-result-banner [role="alert"]')!.textContent!, /The list has been refreshed — review the latest values before selecting it again\./);
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'selectable again once the new version is shown');
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    ui.onUpdate(async () => {});
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.equal(ui.updates.at(-1)!.expected_version, 5, 'the retry uses the refreshed version');
+  } finally { await ui.close(); }
+});
+
+test('a failed post-conflict refresh gets its own retry guidance and never claims the list was refreshed', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', [record({ id: 'rma-conflict', rma_reference: 'RMA-26-00040', record_no: 'RMA-26-00040', rma_version: 4 })]);
+    ui.onUpdate(async () => { throw new ApiError('This RMA changed in another session. Reload it before retrying your change.', 409); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    ui.paged.mock.mockImplementation(async () => { throw new Error('offline'); });
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    const text = ui.doc.querySelector('#bulk-result-banner [role="alert"]')!.textContent!;
+    assert.match(text, /The list could not be refreshed — use Refresh list, then review the latest values before selecting it again\./);
+    assert.doesNotMatch(text, /has been refreshed/);
+  } finally { await ui.close(); }
+});
+
+test('an Apply still running when the page or filters change never restores its old selection or summary', async () => {
+  const ui = await fixture();
+  try {
+    const rows = [
+      record({ id: 'rma-a', rma_reference: 'RMA-26-00050', record_no: 'RMA-26-00050', rma_version: 1 }),
+      record({ id: 'rma-b', rma_reference: 'RMA-26-00051', record_no: 'RMA-26-00051', rma_version: 3 }),
+    ];
+    await ui.render('RMA', 'TASS', rows);
+    const write = deferred<void>();
+    ui.onUpdate(() => write.promise);
+    await act(async () => rowBox(ui.doc, 'RMA-26-00050').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => { applyButton(ui.doc).click(); }); await ui.flush();
+    assert.equal(rowBox(ui.doc, 'RMA-26-00051').disabled, true, 'checkbox edits are blocked while the batch runs');
+    // Filter change mid-batch starts a new scope.
+    await ui.setValue(ui.doc.querySelector('input[placeholder^="Search ref"]') as HTMLInputElement, 'RMA-26');
+    assert.equal(bar(ui.doc), null);
+    write.reject(new Error('Network unavailable.')); await ui.flush();
+    assert.equal(bar(ui.doc), null, 'the failed off-scope row is not restored as a selection');
+    assert.equal(ui.doc.querySelector('#bulk-result-banner'), null, 'the old summary is discarded');
+    // A new selection in the new scope works normally.
+    ui.onUpdate(async () => {});
+    await act(async () => rowBox(ui.doc, 'RMA-26-00051').click()); await ui.flush();
+    assert.match(bar(ui.doc)!.textContent!, /1 selected/);
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.deepEqual(ui.updates.slice(1).map(u => [u.id, u.expected_version]), [['rma-b', 3]]);
+    assert.match(ui.doc.querySelector('#bulk-result-banner [role="status"]')!.textContent!, /Priority updated for 1 record\./);
+  } finally { await ui.close(); }
+});
+
+test('mixed status + priority summaries report only the fields each row actually saved', async () => {
+  installLegacySession('LOGISTICS', 'deliveries');
+  const ui = await fixture();
+  try {
+    const delivery = (id: string, priority: string) => record({ id, record_no: id, category: 'Deliveries', rma_reference: null, reference: id, priority,
+      status: 'Scheduled', allowed_statuses: ['On-Hold', 'Pending'], edit_version: `record:${id}` } as Partial<DeliveryRecord>);
+    await ui.render('Deliveries', 'Logistics', [delivery('DEL-1', '3 - High'), delivery('DEL-2', '1 - Low')]);
+    await act(async () => (ui.doc.querySelector('[aria-label="Select all records on this page"]') as HTMLInputElement).click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-status-select') as HTMLSelectElement, 'On-Hold');
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.deepEqual(ui.updates.map(u => [u.id, u.status, u.priority]), [['DEL-1', 'On-Hold', undefined], ['DEL-2', 'On-Hold', '3 - High']]);
+    const banner = ui.doc.querySelector('#bulk-result-banner [role="status"]')!;
+    assert.equal(banner.textContent, 'Status updated for 2 records. Priority updated for 1 record. 1 record already had the selected priority.');
+    assert.doesNotMatch(banner.textContent!, /Status and priority changes applied/);
+    assert.equal(banner.querySelectorAll('[data-bulk-result-item]').length, 3, 'rendered as structured segments');
+  } finally { await ui.close(); }
+});
+
+test('the bulk bar hides while the Create form is open', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', bulkRows());
+    await act(async () => rowBox(ui.doc, 'RMA-26-00030').click()); await ui.flush();
+    assert.ok(bar(ui.doc));
+    const create = [...ui.doc.querySelectorAll('button')].find(b => b.textContent?.trim() === 'New Record') as HTMLButtonElement;
+    await act(async () => create.click()); await ui.flush();
+    assert.equal(bar(ui.doc), null);
+  } finally { await ui.close(); }
+});
+
+// Code review run 2 regressions: refresh across a scope change, monotonic RMA versions, same-token recovery.
+const conflictRow = (version: number) => record({ id: 'rma-conflict', rma_reference: 'RMA-26-00040', record_no: 'RMA-26-00040', rma_version: version });
+const versionConflict = () => new ApiError('This RMA changed in another session. Reload it before retrying your change.', 409);
+
+test('a 409 that lands after a filter change still refreshes the lists, and the row unblocks on the newer version', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', [conflictRow(4)]);
+    const write = deferred<void>();
+    ui.onUpdate(() => write.promise);
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => { applyButton(ui.doc).click(); }); await ui.flush();
+    // Same record is present in the new result set.
+    await ui.setValue(ui.doc.querySelector('input[placeholder^="Search ref"]') as HTMLInputElement, 'RMA-26-00040');
+    const refresh = deferred<ReturnType<typeof page>>();
+    ui.paged.mock.mockImplementation(() => refresh.promise);
+    const before = ui.paged.mock.callCount();
+    write.reject(versionConflict()); await ui.flush();
+    assert.ok(ui.paged.mock.callCount() > before, 'the refresh starts even though the scope changed');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, true, 'blocked while the refresh is in flight');
+    refresh.resolve(page([conflictRow(5)])); await ui.flush();
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'the refreshed v5 row is selectable');
+    assert.equal(bar(ui.doc), null, 'no old selection restored');
+    assert.equal(ui.doc.querySelector('#bulk-result-banner'), null, 'no old summary over the new scope');
+  } finally { await ui.close(); }
+});
+
+test('an older cached RMA version never clears a conflict block, for the row or select-all', async () => {
+  const ui = await fixture();
+  try {
+    const other = record({ id: 'rma-other', rma_reference: 'RMA-26-00060', record_no: 'RMA-26-00060', rma_version: 1 });
+    await ui.render('RMA', 'TASS', [conflictRow(4), other]);
+    ui.onUpdate(async () => { throw versionConflict(); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    // The post-conflict refresh fails, so the block stays; then another list (different query key)
+    // answers with an older cached copy of the row.
+    ui.paged.mock.mockImplementation(async () => { throw new Error('offline'); });
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    ui.paged.mock.mockImplementation(async () => page([conflictRow(3), other]));
+    await ui.setValue(ui.doc.querySelector('input[placeholder^="Search ref"]') as HTMLInputElement, 'RMA-26');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, true, 'v3 is older than the rejected v4');
+    await act(async () => (ui.doc.querySelector('[aria-label="Select all records on this page"]') as HTMLInputElement).click()); await ui.flush();
+    assert.match(bar(ui.doc)!.textContent!, /1 selected/, 'select-all skips the blocked row');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').checked, false);
+    await act(async () => (ui.doc.querySelector('[aria-label="Clear bulk selection"]') as HTMLButtonElement).click()); await ui.flush();
+    // A later fetch with a genuinely newer version unblocks the row.
+    ui.paged.mock.mockImplementation(async () => page([conflictRow(5), other]));
+    await act(async () => { await ui.client.invalidateQueries({ queryKey: ['records'] }); }); await ui.flush();
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false);
+    await act(async () => (ui.doc.querySelector('[aria-label="Select all records on this page"]') as HTMLInputElement).click()); await ui.flush();
+    assert.match(bar(ui.doc)!.textContent!, /2 selected/);
+  } finally { await ui.close(); }
+});
+
+test('a 409 with another cause surfaces the server reason and the row recovers after a successful refresh with the same token', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', [conflictRow(4)]);
+    ui.onUpdate(async () => { throw new ApiError("Priority can't be changed after a record is Delivered.", 409); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    const text = ui.doc.querySelector('#bulk-result-banner [role="alert"]')!.textContent!;
+    assert.match(text, /1 RMA record could not be updated: Priority can't be changed after a record is Delivered\./);
+    assert.doesNotMatch(text, /changed in another session/);
+    const calls = ui.paged.mock.callCount();
+    await act(async () => (ui.doc.querySelector('#bulk-result-refresh') as HTMLButtonElement).click()); await ui.flush();
+    assert.ok(ui.paged.mock.callCount() > calls, 'the banner offers a visible Refresh list action');
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'same token after an authoritative refresh is selectable again');
+    await act(async () => (ui.doc.querySelector('[aria-label="Select all records on this page"]') as HTMLInputElement).click()); await ui.flush();
+    assert.match(bar(ui.doc)!.textContent!, /1 selected/);
+  } finally { await ui.close(); }
+});
+
+// Code review run 3 regression: a confirmed post-conflict version carries across list caches.
+test('after one list confirms the newer version, another cached list never re-enables the rejected copy during its refetch', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', [conflictRow(4)]);
+    ui.paged.mock.mockImplementation(async () => page([conflictRow(4)]));
+    const search = () => ui.doc.querySelector('input[placeholder^="Search ref"]') as HTMLInputElement;
+    // Prime a second list key (filter B) holding v4, then return to the original list (A).
+    await ui.setValue(search(), 'RMA-26');
+    await ui.setValue(search(), '');
+    ui.onUpdate(async () => { throw versionConflict(); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    ui.paged.mock.mockImplementation(async () => page([conflictRow(5)]));
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'list A refreshed to v5');
+    // Switch to list B while its background refetch is held open: its cached v4 must stay blocked.
+    const refetchB = deferred<ReturnType<typeof page>>();
+    ui.paged.mock.mockImplementation(() => refetchB.promise);
+    await ui.setValue(search(), 'RMA-26');
+    assert.match(ui.doc.querySelector('tbody')!.textContent!, /RMA-26-00040/);
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, true, 'cached v4 on another list stays unselectable');
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    assert.equal(bar(ui.doc), null, 'the stale copy was not captured');
+    refetchB.resolve(page([conflictRow(5)])); await ui.flush();
+    assert.equal(rowBox(ui.doc, 'RMA-26-00040').disabled, false, 'selectable once list B shows v5');
+  } finally { await ui.close(); }
+});
+
+test('Refresh list rewords the banner from the manual refresh outcome', async () => {
+  const ui = await fixture();
+  try {
+    await ui.render('RMA', 'TASS', [conflictRow(4)]);
+    ui.onUpdate(async () => { throw versionConflict(); });
+    await act(async () => rowBox(ui.doc, 'RMA-26-00040').click()); await ui.flush();
+    await ui.setValue(ui.doc.querySelector('#bulk-priority-select') as HTMLSelectElement, '3 - High');
+    ui.paged.mock.mockImplementation(async () => { throw new Error('offline'); });
+    await act(async () => applyButton(ui.doc).click()); await ui.flush();
+    const text = () => ui.doc.querySelector('#bulk-result-banner [role="alert"]')!.textContent!;
+    assert.match(text(), /The list could not be refreshed/);
+    ui.paged.mock.mockImplementation(async () => page([conflictRow(5)]));
+    await act(async () => (ui.doc.querySelector('#bulk-result-refresh') as HTMLButtonElement).click()); await ui.flush();
+    assert.match(text(), /The list has been refreshed — review the latest values before selecting it again\./);
+    assert.doesNotMatch(text(), /could not be refreshed/);
   } finally { await ui.close(); }
 });
