@@ -1,5 +1,5 @@
-import { useId, useState, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from 'react';
-import { Building2, Truck, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from 'react';
+import { Building2, RotateCcw, Truck, X } from 'lucide-react';
 import type { ApiMasterDataAdditionRequest, MasterDataEntityType } from '@/api';
 import { ActionDialog } from '@/components/ActionDialog';
 import { useAccountManagersQuery } from '@/api/queries/useAccountManagersQuery';
@@ -7,7 +7,7 @@ import { useSupplierCategoriesQuery } from '@/api/queries/useSuppliersQuery';
 import { useMasterDataRequestMutations } from '@/api/queries/useMasterDataRequestsQuery';
 import { Field, describedBy, inputClass } from '@/features/admin/directory/DirectoryParts';
 import {
-  emptyRequestForm, entityLabel, requestFormErrors, serverFieldErrors, submitPayload, MAX_COMPANY_SAP_NUMBERS, MAX_SUPPLIER_SAP_NUMBERS, type RequestForm,
+  emptyRequestForm, entityLabel, requestFormErrors, reviewForm, serverFieldErrors, submitPayload, MAX_COMPANY_SAP_NUMBERS, MAX_SUPPLIER_SAP_NUMBERS, type RequestForm,
 } from './requestForm';
 
 const pill = 'inline-flex max-w-full items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs text-slate-700 tabular-nums';
@@ -142,19 +142,58 @@ export function RequestFieldsEditor({ form, setForm, errors, setErrors, showNote
   );
 }
 
-/** TASS: ask an Admin to add a missing Company or Supplier. In-progress record forms are untouched. */
-export default function MasterDataAdditionRequestDialog({ initialEntityType = 'COMPANY', initialName = '', allowedTypes = ['COMPANY', 'SUPPLIER'], onClose }: {
+/** TASS: ask an Admin to add a missing Company or Supplier. In-progress record forms are untouched.
+ * With `resubmitFrom`, a rejected request's values are prefilled for a fresh request; prefilled Account Managers
+ * or categories are only sent once the latest directory lookup confirms they are still active.
+ * `allowedTypes` is live: losing permission keeps the draft but blocks sending until it returns. */
+export default function MasterDataAdditionRequestDialog({ initialEntityType = 'COMPANY', initialName = '', allowedTypes = ['COMPANY', 'SUPPLIER'], resubmitFrom, onClose }: {
   initialEntityType?: MasterDataEntityType;
   initialName?: string;
+  /** Entity types the account may submit right now (re-evaluated on every render). */
   allowedTypes?: readonly MasterDataEntityType[];
+  /** A rejected request to send again: its type is fixed and its values prefill the form. */
+  resubmitFrom?: ApiMasterDataAdditionRequest;
   onClose: (submitted?: ApiMasterDataAdditionRequest) => void;
 }) {
   const formId = useId();
   const { submit } = useMasterDataRequestMutations();
-  const startType = allowedTypes.includes(initialEntityType) ? initialEntityType : allowedTypes[0] ?? 'COMPANY';
-  const [form, setForm] = useState<RequestForm>(() => emptyRequestForm(startType, initialName.trim()));
+  // The type choices are fixed at mount, so a temporary permission loss never reshapes the draft.
+  const [typeChoices] = useState<readonly MasterDataEntityType[]>(() => resubmitFrom ? [resubmitFrom.entity_type] : allowedTypes);
+  const startType = typeChoices.includes(initialEntityType) ? initialEntityType : typeChoices[0] ?? 'COMPANY';
+  const [form, setForm] = useState<RequestForm>(() => resubmitFrom ? reviewForm(resubmitFrom) : emptyRequestForm(startType, initialName.trim()));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState<string | null>(null);
+  const company = form.entity_type === 'COMPANY';
+  const choiceKey = company ? 'account_manager_ids' : 'supplier_category_ids';
+  // Same cache entries (and enabled flags) as the field editor: no extra requests.
+  const managers = useAccountManagersQuery(company);
+  const categories = useSupplierCategoriesQuery(!company);
+  const choices = company ? managers : categories;
+  const activeIds = choices.data ? new Set(choices.data.filter(choice => choice.is_active).map(choice => choice.id)) : null;
+  const [prefilledIds] = useState<ReadonlySet<string>>(() => new Set(resubmitFrom
+    ? (resubmitFrom.entity_type === 'COMPANY' ? resubmitFrom.account_managers : resubmitFrom.supplier_categories).map(choice => choice.id) : []));
+  // Prefilled choices are checked by a lookup started when the dialog opens (and on Retry), even over a fresh
+  // cache entry that may predate a deactivation. A cold load shares the request already in flight.
+  const [lookupSettled, setLookupSettled] = useState(prefilledIds.size === 0);
+  const lookupRun = useRef(0);
+  const refetchChoices = choices.refetch;
+  const verifyChoices = () => {
+    const run = ++lookupRun.current;
+    setLookupSettled(false);
+    void refetchChoices({ cancelRefetch: false }).finally(() => { if (lookupRun.current === run) setLookupSettled(true); });
+  };
+  const verifyRef = useRef(verifyChoices);
+  verifyRef.current = verifyChoices;
+  useEffect(() => { if (prefilledIds.size > 0) verifyRef.current(); }, [prefilledIds]);
+  // Verified = that lookup settled successfully and nothing newer is in flight or paused (offline).
+  const verified = lookupSettled && choices.isSuccess && !choices.isFetching && !choices.isPaused;
+  const prefilledSelected = form[choiceKey].filter(id => prefilledIds.has(id));
+  // Prefilled selections the user did not pick from the visible list must be confirmed before sending.
+  const unresolvedPrefill = prefilledSelected.length > 0 && !verified;
+  const omittedChoices = verified && activeIds ? prefilledSelected.filter(id => !activeIds.has(id)).length : 0;
+  const canSubmitCurrentType = allowedTypes.includes(form.entity_type);
+  const blocked = unresolvedPrefill || !canSubmitCurrentType;
+  const choiceLabel = (count: number) => company ? (count === 1 ? 'Account Manager' : 'Account Managers') : (count === 1 ? 'category' : 'categories');
 
   const switchType = (entity_type: MasterDataEntityType) => {
     if (entity_type === form.entity_type) return;
@@ -163,15 +202,19 @@ export default function MasterDataAdditionRequestDialog({ initialEntityType = 'C
     setForm(value => ({ ...emptyRequestForm(entity_type, value.name), sap_numbers: value.sap_numbers.slice(0, entity_type === 'SUPPLIER' ? MAX_SUPPLIER_SAP_NUMBERS : MAX_COMPANY_SAP_NUMBERS),
       contact_person: value.contact_person, contact_phone: value.contact_phone, address: value.address, notes: value.notes }));
   };
+  const clearPrefilled = () => setForm(value => ({ ...value, [choiceKey]: value[choiceKey].filter(id => !prefilledIds.has(id)) }));
 
   async function send(event?: FormEvent) {
     event?.preventDefault();
     event?.stopPropagation(); // Never reaches a record form this dialog is opened from.
-    const found = requestFormErrors(form);
+    if (blocked || submit.isPending) return; // Also guards Enter, which submits the form directly.
+    // Send exactly what the editor can show: only choices the latest lookup lists as active.
+    const sendable = activeIds ? { ...form, [choiceKey]: form[choiceKey].filter(id => activeIds.has(id)) } : form;
+    const found = requestFormErrors(sendable);
     setErrors(found); setServerError(null);
     if (Object.keys(found).length) return;
     try {
-      const created = await submit.mutateAsync(submitPayload(form));
+      const created = await submit.mutateAsync(submitPayload(sendable));
       onClose(created);
     } catch (error) {
       const mapped = serverFieldErrors(error);
@@ -179,15 +222,50 @@ export default function MasterDataAdditionRequestDialog({ initialEntityType = 'C
     }
   }
 
+  const label = entityLabel(form.entity_type).toLowerCase();
   return (
-    <ActionDialog open size="lg" icon={form.entity_type === 'COMPANY' ? Building2 : Truck} pending={submit.isPending} error={serverError}
-      title={`Request to add ${entityLabel(form.entity_type).toLowerCase()}`}
-      description="An Admin reviews the request and adds it to the directory. You will be notified when it is approved or rejected."
-      confirmLabel="Send request" onConfirm={() => void send()} onDismiss={() => onClose()}>
+    <ActionDialog open size="lg" icon={resubmitFrom ? RotateCcw : company ? Building2 : Truck} pending={submit.isPending} error={serverError}
+      title={resubmitFrom ? `Resubmit ${label} request` : `Request to add ${label}`}
+      description={resubmitFrom
+        ? 'Correct the details and send a new request. The rejected request stays in your history.'
+        : 'An Admin reviews the request and adds it to the directory. You will be notified when it is approved or rejected.'}
+      confirmLabel={resubmitFrom ? 'Send new request' : 'Send request'} confirmDisabled={blocked} onConfirm={() => void send()} onDismiss={() => onClose()}>
       <form id={formId} noValidate onSubmit={event => void send(event)} className="space-y-4">
-        {allowedTypes.length > 1 && (
+        {!canSubmitCurrentType && (
+          <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            Sending {label} requests is not available for your account right now. Your draft is kept{typeChoices.some(type => allowedTypes.includes(type)) ? '; you can switch to a type you may still request' : ' and can be sent once access returns'}.
+          </p>
+        )}
+        {resubmitFrom?.rejection_reason && (
+          <div role="note" aria-label="Previous rejection reason" className="rounded-lg border border-red-200/80 bg-red-50/70 px-3 py-2 text-xs text-red-900">
+            <p className="font-semibold">Previous rejection reason</p>
+            <p className="mt-0.5 whitespace-pre-line break-words">{resubmitFrom.rejection_reason}</p>
+          </div>
+        )}
+        {unresolvedPrefill && (choices.isError || choices.isPaused) && (
+          <div role="alert" className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <p>Could not check whether the {prefilledSelected.length} {choiceLabel(prefilledSelected.length)} from the original request {prefilledSelected.length === 1 ? 'is' : 'are'} still active.</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="rounded-md border border-amber-300 bg-white px-2.5 py-1 font-semibold hover:bg-amber-100" onClick={verifyChoices}>Retry</button>
+              <button type="button" className="rounded-md border border-amber-300 bg-white px-2.5 py-1 font-semibold hover:bg-amber-100" onClick={clearPrefilled}>
+                Remove {prefilledSelected.length === 1 ? 'this selection' : 'these selections'}
+              </button>
+            </div>
+          </div>
+        )}
+        {unresolvedPrefill && !choices.isError && !choices.isPaused && (
+          <p role="status" className="text-xs text-slate-500">Checking the {choiceLabel(2)} from the original request…</p>
+        )}
+        {omittedChoices > 0 && (
+          <p role="status" className="text-xs text-slate-500">
+            {omittedChoices === 1
+              ? `One ${choiceLabel(1)} from the original request is no longer active and was left out.`
+              : `${omittedChoices} ${choiceLabel(omittedChoices)} from the original request are no longer active and were left out.`}
+          </p>
+        )}
+        {typeChoices.length > 1 && (
           <div role="radiogroup" aria-label="What to add" className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
-            {allowedTypes.map(type => (
+            {typeChoices.map(type => (
               <button key={type} type="button" role="radio" aria-checked={form.entity_type === type} onClick={() => switchType(type)}
                 className={`rounded-md px-3 py-1.5 text-xs font-bold uppercase tracking-wider transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-blue ${
                   form.entity_type === type ? 'bg-white text-brand-blue shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>
