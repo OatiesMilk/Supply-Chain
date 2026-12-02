@@ -1,16 +1,33 @@
 # Git Command Cheat Sheet
 
-> Last verified: 2026-10-09 against commit `ccbf192` (`dev`).
+> Last verified: **2026-12-01** against commit `decfe04` (`dev`).
 
-> Current practice: tickets use the Notion `TSK-XX` prefix, ordinary branches start from and target `dev`, and `staging` receives reviewed merges from `dev` for UAT and the Cloudflare build. The repository identifies `main` as the production/release branch, but the exceptional direct-to-`main` hotfix procedure still requires team confirmation before use.
+> Current practice: tickets primarily use the Notion `TSK-XX` prefix (alongside legacy `SC-XX` and audit/issue `GH-XXX` / `AUD-XXX` / `SEC-XX` references). Ordinary task branches start from `origin/dev` and target `dev` via Pull Request. Protected-branch rulesets (`CI Check (dev)` and `CI Check (staging & main)`) block direct pushes to `dev`, `staging`, and `main`.
 
-A reference guide for developers on the Microgenesis Supply Chain team. Use this cheat sheet for daily branch management, rebasing, and troubleshooting.
+A reference guide for developers on the Microgenesis Supply Chain team. Use this cheat sheet for daily branch management, rebasing, PR promotion, and troubleshooting.
 
 > [!IMPORTANT] Core rules for the team
-> - **Ordinary work starts from `dev`:** Feature, fix, refactor and docs pull requests target `dev`.
+> - **Never push directly to `dev`, `staging`, or `main`** (and never pass `--admin` to `gh pr merge`). All changes go through Pull Requests.
+> - **Enable local commit hooks once:** Run `git config core.hooksPath .githooks` after cloning. Never include `Co-Authored-By:` AI trailers or `Generated with ...` footers in commit messages or PR descriptions.
 > - **Update `dev` only with a clean worktree:** Use `git pull --ff-only` while on `dev`.
 > - **Never run `git pull` on a task branch:** Sync it with `git fetch origin && git rebase origin/dev`.
 > - **If you have uncommitted edits:** Always stash first (`git stash`), fetch and rebase, then restore (`git stash pop`).
+
+---
+
+## Branch Naming Conventions
+
+| Type | Pattern | Purpose |
+| :--- | :--- | :--- |
+| Feature | `feature/<subsystem>-TSK-XX-<description>` | New feature work |
+| Bug fix | `fix/<subsystem>-TSK-XX-<description>` | Routine bug fixes |
+| Hotfix | `hotfix/<subsystem>-TSK-XX-<description>` | Urgent production fixes branched from `main` |
+| Refactor | `refactor/<subsystem>-TSK-XX-<description>` | Behavior-preserving code cleanup |
+| Docs | `docs/<subsystem>-<description>` (or `docs/<description>`) | Documentation updates |
+| Chore | `chore/<description>` | Build, CI, dependencies, tooling |
+| Promotion | `release/dev-to-staging-YYYY-MM-DD` / `release/staging-to-main-YYYY-MM-DD` | Scheduled promotion PRs |
+
+Subsystems: `client`, `server`, `api`, `db`, `admin` (plus `repo` for cross-workspace chores/docs).
 
 ---
 
@@ -101,7 +118,7 @@ git add -A
 ```text
 <type>(<subsystem>): <imperative description> (TSK-XX)
 ```
-*(Use `TSK-XX` for Notion tickets or `SC-XX` for legacy tickets. Ticket ID can be omitted for repo-wide chores or docs).*
+*(Use `TSK-XX` for Notion tickets, or `GH-XXX` / `AUD-XXX` / `SEC-XX` / `SC-XX` when applicable. Ticket ID can be omitted for repo-wide chores or docs. Do **not** include any AI attribution trailers or footers — `.githooks/commit-msg` and `.claude/settings.json` enforce this.)*
 
 #### Allowed types
 | Type | Description |
@@ -200,7 +217,16 @@ Because rebase recalculates commit hashes, regular `git push` will be rejected. 
 git push --force-with-lease origin <your-branch-name>
 ```
 > [!CAUTION] Prohibited command
-> Never run `git push --force` or `--force-with-lease` on `main`.
+> Never run `git push --force` or `--force-with-lease` on `dev`, `staging`, or `main`, and never push directly to those protected branches.
+
+### Opening Pull Requests & CI Auto-Merge
+
+For normal tasks targeting `dev` after local verification (`tsc --noEmit`, `test:client`, `test:server`):
+```bash
+gh pr create --base dev --head <your-branch-name> --title "<type>(<subsystem>): <summary>" --body "..."
+gh pr merge --auto --squash --delete-branch
+```
+`CI Check (dev)` holds auto-merge until `Lint, Validate & Build` and `Playwright E2E Tests` both pass. For promotion PRs to `staging` or `main` (`release/dev-to-staging-YYYY-MM-DD`, cut from `origin/staging` when `staging` has squashed release history — see [HANDOVER.md](./HANDOVER.md#5-branching-promotion--release-rules)), leave the PR open without `--auto` so CI and the required approving review (`CI Check (staging & main)`) complete first. Never pass `--admin` to `gh pr merge`.
 
 ---
 
@@ -251,12 +277,14 @@ git pull --ff-only
 git tag -a v<X.Y.Z>-hotfix -m "Hotfix TSK-XX: <short description>"
 git push origin v<X.Y.Z>-hotfix
 
-# 3. Merge the fix forward into dev to avoid regression
-git switch dev
-git merge --no-ff main -m "chore: merge hotfix TSK-XX into dev"
-git push origin dev
+# 3. Open a forward-port PR into dev (do not push directly to dev)
+git switch -c chore/backport-hotfix-TSK-XX origin/dev
+git cherry-pick <hotfix-commit-sha>
+git push -u origin chore/backport-hotfix-TSK-XX
+gh pr create --base dev --head chore/backport-hotfix-TSK-XX --title "chore: forward-port hotfix TSK-XX into dev"
 
-# 4. Clean up the hotfix branch
+# 4. Clean up local branches
+git switch dev
 git branch -d hotfix/<subsystem>-TSK-XX-<description>
 git fetch --prune
 ```
@@ -303,22 +331,19 @@ git reset --hard HEAD~1
 
 ## 8. Common troubleshooting scenarios
 
-### Scenario A: Your push is rejected because main moved ahead
+### Scenario A: Your push to a branch is rejected because the remote moved ahead
 ```text
-! [rejected] main -> main (non-fast-forward)
+! [rejected] <your-branch> -> <your-branch> (non-fast-forward)
 ```
-**Fix:** Run fast-forward pull to bring in the remote commits:
-```bash
-git pull --ff-only
-```
+**Fix:** For `dev` with a clean working tree, pull fast-forward (`git pull --ff-only`). For your own rebased task branch, push with lease (`git push --force-with-lease origin <your-branch>`). Never push directly to `dev`, `staging`, or `main`.
 
-### Scenario B: You accidentally committed on main instead of a feature branch
+### Scenario B: You accidentally committed directly on `dev` (or `main`) instead of a feature branch
 ```bash
 # 1. Create a new branch with your commit intact
 git branch feature/<subsystem>-TSK-XX-<topic>
 
-# 2. Reset local main back to origin/main
-git reset --hard origin/main
+# 2. Reset local protected branch back to origin
+git reset --hard origin/dev   # or origin/main
 
 # 3. Switch to your new branch and continue working
 git switch feature/<subsystem>-TSK-XX-<topic>

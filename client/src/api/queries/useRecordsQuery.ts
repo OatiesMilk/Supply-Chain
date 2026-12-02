@@ -152,6 +152,13 @@ function displayedRecord(queryClient: ReturnType<typeof useQueryClient>, id: str
   }
 }
 
+/** The displayed RMA row's version, or undefined when the row is not an RMA or carries no version. */
+function cachedRmaVersion(queryClient: ReturnType<typeof useQueryClient>, id: string, updates: Partial<DeliveryRecord>): number | undefined {
+  const snapshot = displayedRecord(queryClient, id);
+  if ((updates.category ?? snapshot?.category) !== 'RMA') return undefined;
+  return typeof snapshot?.rma_version === 'number' ? snapshot.rma_version : undefined;
+}
+
 export function createUpdateRecordMutationOptions(queryClient: ReturnType<typeof useQueryClient>) {
   return {
     mutationFn: async ({ id, updates }: { id: string; updates: Partial<DeliveryRecord> }) => {
@@ -183,6 +190,12 @@ export function createUpdateRecordMutationOptions(queryClient: ReturnType<typeof
             else delete extra.received_by;
           }
         }
+        if (extra.expected_version === undefined) {
+          // RMA writes require the reviewed rma_version. Fall back to the row already on screen
+          // (never a fresh fetch, which would let a stale edit pass); explicit caller versions win.
+          const version = cachedRmaVersion(queryClient, id, updates);
+          if (version !== undefined) extra.expected_version = version;
+        }
         if (updates.priority !== undefined) extra.priority = updates.priority;
         if (extra.priority !== undefined || extra.delivery_date !== undefined) {
           const expected = u.expected_edit_version ?? displayedRecord(queryClient, id)?.edit_version;
@@ -210,11 +223,18 @@ export function createUpdateRecordMutationOptions(queryClient: ReturnType<typeof
         // Editors send their captured precondition. Immediate single-field
         // actions may use the record snapshot already displayed in the cache;
         // never fetch a new token to make a stale draft pass.
-        if (rest.expected_edit_version === undefined) {
-          const snapshot = displayedRecord(queryClient, id);
-          if (snapshot?.edit_version) rest.expected_edit_version = snapshot.edit_version;
+        const snapshot = displayedRecord(queryClient, id);
+        if ((rest.category ?? snapshot?.category) === 'RMA') {
+          // The server checks only expected_version on RMA; rma_version itself is read-only.
+          if (rest.expected_version === undefined) {
+            const version = cachedRmaVersion(queryClient, id, updates);
+            if (version !== undefined) rest.expected_version = version;
+          }
+        } else if (rest.expected_edit_version === undefined && snapshot?.edit_version) {
+          rest.expected_edit_version = snapshot.edit_version;
         }
         delete rest.edit_version;
+        delete rest.rma_version;
         const saved = normalizeApiRecord(await api.updateRecord(id, rest));
         if (updates.priority !== undefined && saved.priority !== updates.priority) {
           throw new Error('The server did not save the selected priority. Please try again.');

@@ -11,7 +11,8 @@ import { syncAuthenticatedRoute } from '@/routes/screenRouting';
 import { lazyPage } from '@/routes/lazyPage';
 import { PageDataContext } from '@/routes/PageDataGate';
 import { useServerAvailability } from '@/hooks/useServerAvailability';
-import { permissionSessionKey } from '@/utils/permissions';
+import { MY_REQUESTS_SCREEN, permissionSessionKey } from '@/utils/permissions';
+import { MASTER_DATA_REQUEST_SUMMARY, useMasterDataRequestsQuery } from '@/api/queries/useMasterDataRequestsQuery';
 import { DashboardFilterId } from '@/utils/dashboardFilters';
 import ServerUnavailableView from '@/features/auth/ServerUnavailableView';
 import { canManageAdminSettings } from '@/layouts/accountSettingsAccess';
@@ -166,6 +167,9 @@ function AuthenticatedApp() {
 
   // Role permissions & screen access hook
   const { effectiveScreens, canAccess } = usePermissions(authUser);
+  // Shared one-row summary (same cache entry as My Requests and the RMA form): TASS only.
+  const myRequestsSummary = useMasterDataRequestsQuery(MASTER_DATA_REQUEST_SUMMARY, canAccess(MY_REQUESTS_SCREEN));
+  const myRequestsPendingCount = myRequestsSummary.data?.counts.pending ?? 0;
 
   const isSidebarOpen = useUIStore(s => s.isSidebarOpen);
   const setIsSidebarOpen = useUIStore(s => s.setIsSidebarOpen);
@@ -185,11 +189,13 @@ function AuthenticatedApp() {
   const navigate = useUIStore(s => s.handleNavigate);
   const navigateAdditionRequest = useUIStore(s => s.handleNavigateAdditionRequest);
   const selectedAdditionRequestId = useUIStore(s => s.selectedAdditionRequestId);
+  const additionRequestNonce = useUIStore(s => s.additionRequestNonce);
   const setSelectedAdditionRequestId = useUIStore(s => s.setSelectedAdditionRequestId);
   const clearSelectedAdditionRequestId = useCallback(() => setSelectedAdditionRequestId(null), [setSelectedAdditionRequestId]);
   const handleNavigate = useCallback((screen: string, itemId?: string, filterId?: DashboardFilterId) => {
     if (screen !== 'no-access' && !effectiveScreens.has(screen)) {
-      openAccessRequest(screen);
+      // My Requests is derived from the TASS role, not grantable: there is no access to request.
+      if (screen !== MY_REQUESTS_SCREEN) openAccessRequest(screen);
       return;
     }
     navigate(screen, itemId, filterId);
@@ -198,7 +204,8 @@ function AuthenticatedApp() {
   // Client-side routing
   useEffect(() => {
     const syncRoute = () => {
-      syncAuthenticatedRoute(effectiveScreens, handleNavigate, navigateAdditionRequest);
+      // History-neutral: hydration and popstate rewrite the current entry; only user clicks push.
+      syncAuthenticatedRoute(effectiveScreens, handleNavigate, (screen, requestId) => navigateAdditionRequest(screen, requestId, { replace: true }));
     };
     syncRoute();
     window.addEventListener('popstate', syncRoute);
@@ -296,6 +303,7 @@ function AuthenticatedApp() {
         salesOrdersActiveCount,
         accountingActiveCount,
         procurementActiveCount,
+        myRequestsPendingCount,
         onRequestAccess: () => openAccessRequest(''),
       }}
       navbarProps={{
@@ -340,6 +348,7 @@ function AuthenticatedApp() {
           setSelectedProductId={setSelectedProductId}
           selectedAdditionRequestId={selectedAdditionRequestId}
           clearSelectedAdditionRequestId={clearSelectedAdditionRequestId}
+          additionRequestNonce={additionRequestNonce}
           handleCreateCustomer={handleCreateCustomer}
           handleCreateSupplier={handleCreateSupplier}
           handleCreateDriver={handleCreateDriver}

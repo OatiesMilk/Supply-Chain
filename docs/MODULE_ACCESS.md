@@ -1,162 +1,98 @@
-# Module access (TSK-55)
+# Module access (TSK-55 & V1 Policy Control)
 
-> Last verified: 2026-10-09 against commit `ccbf192` (`dev`).
+> Last verified: **2026-12-01** against commit `decfe04` (`dev`).
 
-`server/src/services/permissions.ts` owns the screen catalog, role defaults,
-account overrides, resource dependencies and effective access calculation.
-Module Access edits one account, not the defaults of every account in a role.
-An explicit grant adds a module; an explicit denial removes it; resetting removes
-the overrides. Existing overrides continue to apply after a role change where
-the new role supports that module.
+`server/src/services/permissions.ts`, `moduleAccessRules.ts`, `permissionCatalog.ts`,
+`permissionEvaluator.ts`, and `permissionManagement.ts` own the screen catalog, role defaults,
+account overrides, resource dependencies, immutable role ceilings, and effective access calculation.
+Module Access edits one account (or in `V1` mode, also edits `RolePolicy` permissions for a role via
+`/api/v1/admin/roles/:role/permissions`). Resetting overrides (`PUT /api/v1/users/:id/permissions`
+with an empty list or `POST /api/v1/users/:id/permissions/reset`) restores role defaults.
+
+## Permission modes (`LEGACY` vs `V1`)
+
+`PERMISSION_MODE` in `server/.env` controls policy resolution (`permissionManagement.ts`):
+- **`LEGACY` (default):** Resolves `ROLE_DEFAULTS[role]` merged with per-account `UserPermission` overrides (`GRANTED`/`DENIED`), narrowed by `moduleAccessRules.ts`. Role policy editing is disabled in read-only candidate view until `V1` rollout is activated.
+- **`V1`:** Uses `RolePolicy` (`RolePermission` action rows) merged with per-user `UserPermissionOverride` (`ALLOW`/`DENY`) entries via `permissionEvaluator.ts`, also narrowed by `moduleAccessRules.ts`. Requires initialized policies and verified conversion ([GH-249](./GH-249-permission-rollout.md)). Admin edits role policies via `GET`/`PUT /api/v1/admin/roles/:role/permissions`.
+
+Both modes are narrowed unconditionally by immutable `moduleAccessRules.ts` ceilings — stored `Allow` rows cannot override them.
 
 ## Default screens by role
 
-Generated from `ROLE_DEFAULTS` and `SCREEN_LABELS` in `services/permissions.ts`.
-`Y` = default grant. An Admin can grant or deny any non-privileged screen per
-account (see "Privileged modules" below).
+Generated from `ROLE_DEFAULTS`, `SCREEN_LABELS` (`services/permissions.ts`), and runtime
+`moduleAccessRules.ts` ceilings. `Y` = effective default grant.
 
-| Screen key (sidebar label) | SC | Logistics | TASS | Admin | Driver |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `main` (Main) | Y | Y | Y | Y | |
-| `dashboard` (Dashboard) | Y | Y | Y | Y | |
-| `deliveries` (Deliveries) | Y | Y | | Y | |
-| `rma` (RMA) | Y | Y | Y | Y | |
-| `accounting_collection` (Accounting Collection) | Y | Y | Y | Y | |
-| `procurement_pickup` (Procurement Pick-up) | Y | Y | | Y | |
-| `sales_orders` (Sales Orders) | Y | Y | | Y | |
-| `customers` (Customers) | Y | Y | | Y | |
-| `suppliers` (Suppliers) | Y | Y | Y | Y | |
-| `driver` (Driver View) | | Y | | Y | |
-| `driver_manager` (Driver Manager) | | Y | | Y | |
-| `calendar` (Delivery Calendar) | | Y | | Y | |
-| `driver_board` (Driver Board) | | Y | | Y | |
-| `am_directory` (AM Directory) | Y | | | Y | |
-| `transactions` (Transaction Center) | Y | Y | Y | Y | |
-| `statistical_reports` (Reports) | | Y | | Y | |
-| `inventory` (SKU Master) | | | | Y | |
-| `data_sampler` (Data Sampler) | | | | Y | |
-| `admin` (Admin Panel) | | | | Y | |
-| `driver_dashboard` (Driver Dashboard) | | | | | Y |
+| Screen key (sidebar label) | SC | Logistics | TASS | Admin | Driver | Notes / restrictions |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `main` (Main) | Y | Y | Y | Y | | |
+| `dashboard` (Dashboard) | Y | Y | Y | Y | | |
+| `deliveries` (Deliveries) | Y | Y | | Y | | Admin: view-only |
+| `rma` (RMA) | | Y | Y | Y | | Hard-locked to `TASS`, `LOGISTICS`, `ADMIN` only; **never grantable to SC** |
+| `accounting_collection` (Accounting Collection) | Y | Y | | Y | | Stripped from TASS at runtime by `moduleAccessRules`; **never grantable to TASS** |
+| `procurement_pickup` (Procurement Pick-up) | Y | Y | | Y | | Stripped from TASS at runtime by `moduleAccessRules`; **never grantable to TASS** |
+| `sales_orders` (Sales Orders) | Y | Y | | Y | | Admin: view-only |
+| `customers` (Customers) | Y | Y | | Y | | |
+| `suppliers` (Suppliers) | Y | Y | Y | Y | | |
+| `my_requests` *(derived client screen)* | | | Y | | | Derived in `client/src/utils/permissions.ts` for TASS when `companies` or `suppliers` read access is present (not editable in Module Access) |
+| `driver` (Driver View) | | Y | | Y | | |
+| `driver_manager` (Driver Manager) | | Y | | Y | | |
+| `calendar` (Delivery Calendar) | | Y | | Y | | |
+| `driver_board` (Driver Board) | | Y | | Y | | |
+| `am_directory` (AM Directory) | Y | | | Y | | |
+| `transactions` (Transaction Center) | Y | Y | Y | Y | | TASS scoped to RMA rows only |
+| `statistical_reports` (Reports) | | Y | | Y | | Catalog label: `Statistical Reports` |
+| `inventory` (SKU Master) | | | | Y | | Admin-default since TSK-118; grantable to staff |
+| `data_sampler` (Data Sampler) | | | | Y* | | \*Dev/test builds only (`DATA_SAMPLER_ENABLED`); hidden from UI & `404` on API in staging/prod |
+| `admin` (Admin Panel) | | | | Y | | Reserved strictly for `ADMIN` |
+| `driver_dashboard` (Driver Dashboard) | | | | | Y | Mobile-only standalone view for `DRIVER` |
 
 Notes:
+- **TASS scope:** TASS reads **RMA records only** (`readableCategories` in `services/recordAccess.ts`). Both `Accounting Collection` and `Procurement Pick-up` are blocked for TASS at runtime and cannot be granted via overrides (frozen `ROLE_DEFAULTS.TASS` entries remain only for V1 migration compatibility).
+- **Logistics & RMA:** Logistics can dispatch `Logistics Transport` RMAs, execute transport after the Logistics transport switch, and correct completed RMA transport details, but cannot create or edit RMA business payloads or confirm receipt/completion.
+- **Retired / unrouted screens:** There is no Status History screen (`TSK-103`). `WarehousesView.tsx` and `WarehouseWorkspace.tsx` remain unrouted in `client/src/features/inventory/`.
 
-- SKU Master is an Admin-only default since TSK-118. Admin can grant it to another account.
-- Record visibility: TASS reads only RMA and Accounting Collection records
-  (`readableCategories` in `services/recordAccess.ts`). The Procurement Pick-up
-  screen was removed from TASS on 2026-11-11 and cannot be granted back.
-- Logistics cannot create or edit RMA records regardless of module grants.
-- There is no Status History screen (removed in TSK-103).
+## Operational module rules (`moduleAccessRules.ts`)
 
-## Operational module rules (driver job cards, 2026-11-11)
-
-Source: `server/src/services/moduleAccessRules.ts` (mirrored for the UI in
-`client/src/utils/moduleAccessRules.ts`). These rules narrow whatever the
-permission mode (LEGACY or V1) and stored role policies allow; a stored Allow
-cannot bypass them, and stored `RolePolicy` rows are not changed.
+Source: `server/src/services/moduleAccessRules.ts` (mirrored for UI gating in `client/src/utils/moduleAccessRules.ts`).
 
 | Module | Sales Coordinator | Logistics | TASS | Admin | Driver |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Deliveries | Create, edit, submit | Assign driver, run, Pending/Reschedule | No access | View only | Assigned runs: Start, Complete |
-| RMA | No access | View, assign driver (Logistics transport only); for the assigned driver, Start and Complete transport and upload the proof photo (after the Logistics transport switch) | Create, edit, receipt, final completion | View only | Assigned Logistics-transport RMAs: Start, Complete transport |
-| Procurement Pick-up | Create, edit, submit | Assign driver, run, Pending/Reschedule | No access (screen removed) | View only | Assigned runs: Start, Complete |
-| Sales Orders | Create, edit, submit | Assign driver, run, Pending/Reschedule | No access | View only | Assigned runs: Start, Complete |
+| **Deliveries** | Create (sole creator), edit, submit, **Transport sign-off** (`RECEIVE`) | Assign driver, run, Pending/Reschedule | No access | View only | Assigned runs: Start transport, Complete transport |
+| **RMA** | No access (blocked) | View, assign driver (`Logistics Transport` only), Start/Complete transport + upload photo (after Logistics transport switch), **correct completed transport** (`ASSIGN`) | Create, edit, `DailyHandoffControl` dispatch, physical receipt (editable date, optional recipient omitted in UI), final completion | View only | Assigned `Logistics Transport` RMAs: Start transport, Complete transport |
+| **Accounting Collection** | Create, edit, submit, **Transport sign-off** (`RECEIVE`) | Create, edit, assign driver, run, Pending/Reschedule, **Verify collection** (`VERIFY_COLLECTION`) | **No access** (blocked) | Create, edit, manage under granted actions (**cannot** verify collections or sign off transport) | Assigned collections: Start transport, Complete transport |
+| **Procurement Pick-up** | Create (sole creator), edit, submit, **Transport sign-off** (`RECEIVE`) | Assign driver, run, Pending/Reschedule | **No access** (blocked) | View only | Assigned runs: Start transport, Complete transport |
+| **Sales Orders** | Create (sole creator), edit, submit, **Transport sign-off** (`RECEIVE`) | Assign driver, run, Pending/Reschedule | No access | View only | Assigned runs: Start transport, Complete transport |
 
-- Admin "view only" blocks every write on these four modules: create, edit,
-  submit, assign, RMA assignment, Time In, status, attachments, comments,
-  timestamp corrections and record emails. Accounting Collection is unchanged.
-- RMA with `INTERNAL_NO_DRIVER` or `SUPPLIER_COLLECTION` movement never gets a
-  driver and never reaches a driver dashboard.
-- Drivers can only start transport and complete. `PATCH /records/:id/status`
-  from a Driver accepts only `Delivered`; anything else is a 403. Completing
-  any job needs a saved JPG/PNG proof photo (10 MB per file, JPG/PNG/PDF/DOCX/XLSX,
-  at most 10 files and 50 MB per record) and Received By (1 to 120 characters).
-  For RMA the name is stored in `rmaTransportReceivedBy`, separate from the
-  TASS receipt recipient.
-- Driver record responses include `driver_actions: { start, complete,
-  start_blocked_reason }`.
+- **Admin "view only"** blocks writes on `Deliveries`, `RMA`, `Procurement Pick-up`, and `Sales Orders` (create, edit, submit, assign, Time In, status transitions, attachments, comments, transport corrections, and record emails). Admin retains operational creation/editing only on `Accounting Collection`, and cannot perform SC transport sign-off (`PATCH /api/v1/records/:id/complete`), Logistics collection verification (`PATCH /api/v1/records/:id/verify-collection`), or TASS RMA receipt/completion.
+- **Sales Coordinator creation boundary:** Only `SALES_COORDINATOR` can create `Deliveries`, `Procurement Pick-up`, and `Sales Orders`, and only `SALES_COORDINATOR` can perform non-RMA transport verification sign-off (`Transport Complete` → `Delivered`).
+- **TASS Collection removal & Logistics verification:** Accounting Collection verification (`PATCH /api/v1/records/:id/verify-collection`) belongs exclusively to `LOGISTICS` (`VERIFY_COLLECTION` in V1) after Sales Coordinator sign-off completes.
+- **Driver execution boundaries:** `PATCH /api/v1/records/:id/status` from a `DRIVER` accepts only `Delivered` (which moves ordinary runs to **`Transport Complete`** awaiting Sales verification, and RMAs are handled via `PATCH /api/v1/records/:id/rma-transport`). Proof requires a verified JPG/PNG photo plus `Received by` (1–120 chars; stored in `rmaTransportReceivedBy` on RMA, distinct from TASS's optional receipt recipient). Drivers can act on today's and overdue runs (`driver_actions: { start, complete, start_blocked_reason }`); future unstarted runs remain read-only.
 
 ## Privileged modules and shared resources
 
-- Admin Panel is reserved for the ADMIN role and cannot be revoked from it.
-  Non-admin grants previously stored for this screen are ignored. Delegating user
-  or integration management requires a separate action-level permission design.
-- Data Sampler is restricted to ADMIN. Driver accounts use Driver Dashboard only.
-  The editor locks unsupported options and the API rejects attempts to change them.
-- Ordinary screen grants authorize reads for that module. Existing action/field
-  restrictions still govern writes (for example, driver management requires
-  Logistics/Admin and driver assignments retain their existing restrictions).
-- Company/driver lookups can be used by permitted operational screens even when
-  their directory screen is disabled. Lookup access does not grant directory
-  management. Supplier lookup access is also needed by Procurement Pick-up.
-- SKU endpoints require SKU Master access; dashboard data remains available from
-  the separately authorized dashboard statistics endpoint. Transaction Center and
-  reporting are independent read capabilities and retain their own data views.
-- Shared record endpoints apply existing TASS category and Driver assignment
-  limits. Explicit operation-category denials additionally filter record lists,
-  details, comments, audit history and record-based email requests. Aggregate
-  screens can read shared records but do not grant unrestricted editing.
+- **Admin Panel (`admin`)** is reserved exclusively for `ADMIN` and cannot be revoked from `ADMIN` or granted to non-admins.
+- **Data Sampler (`data_sampler`)** is restricted to `ADMIN` AND further gated by `DATA_SAMPLER_ENABLED` (stripped from staging/production frontend builds and returns `404` on the API outside local dev/test).
+- **TASS Master Data Requests (`master-data-requests`)** require `TASS` with RMA write access to submit (`/api/v1/master-data-requests`) and `ADMIN` with `SCREEN:admin WRITE` + target catalog authority to approve/reject.
+- **Company, driver, and supplier lookups** remain available for permitted operational creation/dispatch screens without granting directory management screens.
 
 ## Session and persistence behavior
 
-Login and `/auth/me` return the same session DTO, including `permissions`,
-`effectiveScreens`, `resources` and `permissionVersion`. Responses are not cached.
-The client never substitutes role defaults when the snapshot is missing.
+`POST /api/v1/auth/login` and `GET /api/v1/auth/me` return the same session DTO (`permissions`, `effectiveScreens`, `resources`, `activeMode`, `contractVersion`, `snapshot` / `capabilities`, `decisions`, `permissionVersion`) with `Cache-Control: no-store`. The client never synthesizes role defaults when the snapshot is absent.
 
-Every protected API request reloads the current account and permissions. An
-already-issued cookie therefore does not preserve revoked access. The client
-refreshes its session every 30 seconds, on focus/reconnect, and following an API
-401/403. Saving one's own overrides refreshes the session immediately. An
-unverifiable session clears local access. Browser timer throttling can delay
-background-tab polling; the server still checks each request.
+Every protected request reloads current user state and effective permissions from PostgreSQL. The client refreshes `/api/v1/auth/me` every 30 seconds, on window focus/reconnect, and after `401`/`403` errors; changing `permissionVersion` clears and rebuilds the query cache and closes open search/detail panels.
 
-A changed permission version replaces the query cache and closes open search
-and detail state. Logout/login creates a new session cache. Old session responses
-cannot replace newer accounts. Business queries no longer restore unscoped local
-storage or simulate successful writes when the server rejects/fails a request.
+Denied sidebar items are hidden, unauthorized direct routes fall back to an allowed route, and accounts with zero granted screens land on `/no-access`.
 
-Denied links are hidden, direct URLs fall back to an allowed route, and accounts
-without any modules reach `/no-access` with a sign-out option.
-
-Permission edits require the editor's `expectedVersion`. The backend validates
-the full payload, locks the target user row, checks the version, replaces overrides
-and writes the audit entry in one transaction. Stale editors receive 409; close
-and reopen Module Access to review current values. No database migration is needed.
-Deploy/restart the client and server together because the session contract changed.
+Permission updates (`PUT /api/v1/users/:id/permissions` or `PUT /api/v1/admin/roles/:role/permissions`) validate `expectedVersion`, lock the target row inside a transaction, persist overrides/policies and audit entries atomically, and return `409 Conflict` on stale versions.
 
 ## Verification
 
-From the repository root:
-
 ```powershell
 npm run lint --workspace=client
-npm run lint --workspace=server
-npm run build
+npm run lint --workspace=mg-portal-server
+npm run build --workspace=client
 npm run test:client
 npm run test:server
 ```
 
-Both workspaces use Node's built-in test runner through `tsx` (not Vitest).
-The permission suites are `client/tests/permissions.test.ts` and
-`server/tests/permissions.test.ts`.
-
-The server HTTP tests use the actual routers/middleware with database test
-doubles. Transaction tests simulate rollback and stale versions; they do not
-replace live PostgreSQL concurrency testing.
-
-Browser acceptance checks:
-
-1. As Admin, disable Main and Dashboard for a Sales Coordinator and save. Log
-   out and sign into that account without refreshing. Both links must be hidden
-   immediately, and the landing page must be permitted.
-2. Try `/main`, `/dashboard` and history navigation. Denied pages must not render.
-3. Deny SKU Master and Transaction Center; verify their links and direct API
-   requests are blocked. Verify other permitted modules still load.
-4. Keep the target account open in another browser/profile. Change its permissions
-   as Admin. Focus that window or wait for the refresh; removed access and cached
-   details must disappear. Direct API requests must already be denied.
-5. Grant an ordinary module, reset defaults, and repeat with TASS and Logistics.
-   Driver Manager and Reports (Statistical Reports) must appear correctly
-   in the editor. Admin Panel remains locked to Admin accounts.
-6. Deny all modules for a non-admin; verify the no-access page and sign out.
-7. Open Module Access in two admin sessions. Save one, then save the stale editor;
-   it must report a conflict rather than overwrite the newer changes.
+Relevant test suites include `client/tests/permissionsV1.test.ts`, `client/tests/sessionNavigation.test.ts`, `server/tests/permissions.test.ts`, `server/tests/permissionsV1.test.ts`, `server/tests/permissionEvaluator.test.ts`, `server/tests/permissionManagement.test.ts`, and `server/tests/moduleAccessRules.test.ts`. For real PostgreSQL transaction/lock testing, execute `server/tests/*.postgres.test.ts` serially against a disposable `127.0.0.1` database.
