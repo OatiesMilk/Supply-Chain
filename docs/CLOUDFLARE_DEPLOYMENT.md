@@ -1,6 +1,6 @@
 # Cloudflare Deployment
 
-Start with the [unified deployment runbook](DEPLOYMENT.md). This page provides Cloudflare-specific detail; API URLs were reviewed against `1f46bfb` on 2026-11-04.
+Start with the [unified deployment runbook](DEPLOYMENT.md). This page provides Cloudflare-specific detail; reviewed against `decfe04` (`dev`) on **2026-12-01**.
 
 > This guide documents the repository configuration and safe checks. The Cloudflare, Render, and Supabase dashboards have not been inspected, so it does not confirm any live project, branch, environment variable, or deployment setting.
 
@@ -13,7 +13,8 @@ The repository-consistent Pages build settings are:
 | Setting | Intended value |
 | --- | --- |
 | Project root | **client** |
-| Build command | **npm run build** |
+| Build command (production) | **npm run build** |
+| Build command (staging) | **npm run build -- --mode staging** |
 | Build output directory | **dist** |
 | Advanced Mode entrypoint | **_worker.js** in the output directory |
 

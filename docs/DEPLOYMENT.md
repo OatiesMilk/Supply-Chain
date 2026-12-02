@@ -1,10 +1,10 @@
 # Deployment runbook
 
-Reviewed: **2026-11-04** against application revision **`1f46bfb`**.
+Reviewed: **2026-12-01** against `dev` revision **`decfe04`**.
 
-This is the primary deployment guide for the Supply Chain portal. It brings together the frontend, API, database, attachment storage, authentication, release validation and rollback steps. Commands below describe operator actions; this documentation update did not deploy services, apply migrations, provision accounts or change hosted settings. Provider dashboards and the currently deployed release have not been inspected.
+This is the primary deployment guide for the Supply Chain portal. It brings together the frontend, API, database, attachment & signature storage, authentication, mail routing, release validation and rollback steps. Commands below describe operator actions; this documentation update did not inspect live Cloudflare, Render, or Supabase provider dashboards.
 
-The current API prefix is **`/api/v1`**. Unversioned `/api` requests have no compatibility alias. Frontend pages retain URLs such as `/dashboard`, `/deliveries` and `/admin`.
+The current API prefix is **`/api/v1`**. Unversioned `/api` requests have no compatibility alias and return JSON `404`. Frontend pages retain URLs such as `/dashboard`, `/deliveries`, `/rma`, `/my-requests`, and `/admin`.
 
 ## 1. Deployment layout
 
@@ -60,16 +60,20 @@ Use [server/.env.staging.example](../server/.env.staging.example) as the hosted 
 | `APP_URL` | Same clean frontend HTTPS origin for Microsoft redirects; no path/query/fragment |
 | `TRUSTED_ORIGINS` | Additional explicitly approved frontend origins only; do not allow every preview origin |
 | `POD_STORAGE_PROVIDER` | Explicit `supabase` for private hosted storage, or reviewed `local` with a persistent disk |
+| `POD_UPLOAD_DIR`, `POD_TEMP_DIR` | Local POD storage & upload quarantine paths when using `local` storage (on Render persistent disk `/data`) |
+| `SIGNATURE_STORAGE_PROVIDER`, `SUPABASE_SIGNATURE_BUCKET` | Optional overrides for user digital signature storage (default to `POD_STORAGE_PROVIDER` and `SUPABASE_STORAGE_BUCKET` / `pod`) |
+| `SIGNATURE_UPLOAD_DIR`, `SIGNATURE_TEMP_DIR`, `DISPATCH_TEMP_DIR` | Local signature storage & temp quarantine paths. **Important:** if using `local` storage on Render, set `SIGNATURE_UPLOAD_DIR=/data/uploads/signatures` explicitly (the default `uploads/signatures` is ephemeral) |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET` | Storage project, server-only key and private bucket when using Supabase |
-| `POD_UPLOAD_DIR` | Used for `local` storage; must point inside the mounted persistent disk |
 | `PROXY_SHARED_SECRET` | Same private value on API and Cloudflare runtime |
 | `REQUIRE_PROXY_SECRET` | Enable `true` after verifying the proxy, as described in section 7 |
 | `TRUST_PROXY` | Verified proxy hop count only for another proxy path without the Worker secret; do not guess |
-| `RENDER_EXTERNAL_URL` | API origin, without `/api/v1`, if using the existing self-ping |
-| `PERMISSION_MODE` | Preserve the verified mode; do not switch as part of the URL migration |
+| `MAIL_PROVIDER` | Explicit mail transport selector: `auto` (default), `graph`, `smtp`, or `mock` |
+| `BILLING_NOTIFICATION_USER_EMAIL` | Exact email of the active, authorized portal account receiving completed collection billing alerts |
+| `RENDER_EXTERNAL_URL` | API origin, without `/api/v1`, if using the existing 10-minute self-ping |
+| `PERMISSION_MODE` | Preserve the verified mode (`LEGACY` default, or `V1` only after rollout); do not switch as part of URL or release promotion |
 | `LOCAL_DESTRUCTIVE_SEED` | Keep `false` on hosted environments |
 
-`render.yaml` currently supplies only part of this configuration. In particular, it does **not** set `POD_STORAGE_PROVIDER`, `APP_URL`, Worker secrets or an HTTP `healthCheckPath`. Set and verify these in the appropriate hosted settings before treating the service as ready. An unset storage provider currently defaults to local disk with a production warning; it does not stop startup. Do not infer hosted values from the blueprint.
+`render.yaml` specifies `healthCheckPath: /api/v1/health`, `PORT=4000`, `POD_UPLOAD_DIR=/data/uploads/pod`, and a 10 GB `/data` disk, while intentionally omitting secrets and storage provider toggles (`POD_STORAGE_PROVIDER`, `APP_URL`, `APP_ENV`, `PROXY_SHARED_SECRET`, `REQUIRE_PROXY_SECRET`, `MAIL_PROVIDER`, `SIGNATURE_UPLOAD_DIR`). Set and verify all runtime variables in the Render dashboard; an unset storage provider defaults to local disk with a production warning, and `SIGNATURE_UPLOAD_DIR` defaults outside `/data` unless explicitly set.
 
 ### Frontend build on Cloudflare
 
@@ -97,7 +101,7 @@ The current application accepts PDF, JPG/JPEG, PNG, DOCX and XLSX, up to **10 Mi
 
 If an operator chooses `POD_STORAGE_PROVIDER=local`, the blueprint mounts `/data` and sets `POD_UPLOAD_DIR=/data/uploads/pod`. Confirm the actual disk exists, survives redeploys and is writable. Merely setting the directory does not create persistent storage.
 
-Attachment deletion jobs are bound to their storage target. Before changing provider, bucket or directory, follow [attachment deletion cleanup](STAGING_CONFIGURATION.md#attachment-deletion-cleanup) and drain the old target's pending jobs. Do not assume changing environment settings migrates files or redirects old cleanup jobs.
+Attachment deletion jobs are bound to their storage target. Before changing provider, bucket or directory, follow [attachment and signature deletion cleanup](STAGING_CONFIGURATION.md#attachment-and-signature-deletion-cleanup) and drain the old target's pending jobs. Do not assume changing environment settings migrates files or redirects old cleanup jobs.
 
 Seed preparation is a separate optional operation. For an explicitly approved staging dataset, follow [staging-seed.md](staging-seed.md); its preview/apply/reset safeguards remain applicable. Deployment must not run a seed automatically.
 
@@ -108,15 +112,16 @@ Use the approved repository/release commit in a Render Node web service. The che
 | Setting | Repository value |
 | --- | --- |
 | Root directory | `server` |
+| Health check path | `/api/v1/health` |
 | Build command | `npm install --include=dev && npx prisma generate && npm run build` |
 | Start command | `npx prisma migrate deploy && npm run start` |
 | API start script | `node dist/src/index.js` |
 | Port | `4000` in the blueprint |
-| Persistent disk | `/data`, if using the blueprint's disk configuration |
+| Persistent disk | `pod-storage` (10 GB) mounted at `/data` |
 
 Keep build-time development dependencies available: TypeScript and the Prisma CLI are required. Confirm that the selected provider root, workspace installation and logs correspond to this repository. Render supports project-specific build/start commands; see [its Express deployment guide](https://render.com/docs/deploy-node-express-app).
 
-Configure the service's **HTTP health-check path** to `/api/v1/health`. It checks database connectivity and required environment presence; it does not verify bucket persistence, active permission mode or mail delivery. The current blueprint has no `healthCheckPath`, so a dashboard/operator setting is needed unless a separately reviewed blueprint change adds it. Render documents the [HTTP health-check setting](https://render.com/docs/health-checks#setup).
+[render.yaml](../render.yaml) already configures `healthCheckPath: /api/v1/health`. It checks database connectivity and required production environment presence (`DATABASE_URL`, `JWT_SECRET`), exposing `{ ok: true }` (`200`) or `{ ok: false }` (`503`) without bucket persistence, permission mode, or mail-delivery details. Verify in the Render dashboard that existing manually provisioned services match this setting; see Render's [HTTP health-check guide](https://render.com/docs/health-checks#setup).
 
 Deploy through the approved release process. Check that Prisma reports the expected committed migrations and that startup succeeds. If a migration fails, stop release promotion, inspect the failure and use the reviewed migration recovery process. Do not remove `migrate deploy` from the start command to hide a missing-table error.
 
@@ -191,13 +196,16 @@ The new callback path also scopes the temporary SSO-state cookie. Restart sign-i
 
 ### Email and billing recipients
 
-The code chooses Microsoft Graph when all three Azure variables are set; otherwise it uses SMTP when `SMTP_HOST` is set, otherwise mock logging. There is no independent provider selector. Enabling SSO credentials can therefore change mail routing too.
+Mail transport selection is controlled by `MAIL_PROVIDER` (`auto`, `graph`, `smtp`, or `mock`; default `auto`):
+- With `auto`, the code uses Microsoft Graph when all three `AZURE_*` credentials are set, otherwise SMTP when `SMTP_HOST` is set, otherwise `mock` logging.
+- Setting `MAIL_PROVIDER=mock` or `MAIL_PROVIDER=smtp` keeps Microsoft SSO enabled **without** routing email through Graph.
+- Setting explicit `graph` or `smtp` fails sends with a configuration error if required credentials are missing and never falls back silently to `mock`. Authenticated Admins can inspect resolved transport status at `GET /api/v1/admin/integration-status`.
 
-For Graph, verify provider permissions/consent and the approved sender mailbox used by `SMTP_FROM`; this code passes that setting as the Graph user/mailbox identifier. For SMTP, configure `SMTP_HOST`, `SMTP_PORT`, credentials and sender for the approved provider. Test only approved recipients. A configured or provider-accepted send is not proof of inbox delivery.
+For Graph, verify Entra `Mail.Send` application consent and the sender address in `SMTP_FROM` (`Display Name <user@domain>` is supported; Graph extracts the bare email address via `extractSenderAddress`, whereas SMTP passes `SMTP_FROM` as-is). For SMTP, configure `SMTP_HOST`, `SMTP_PORT`, credentials and `SMTP_FROM`. Test only approved recipients; a provider-accepted send is not proof of inbox delivery.
 
-If collection billing notifications are required, set `BILLING_NOTIFICATION_USER_EMAIL` to the exact existing active portal user's email and verify current Accounting Collection read authority. Missing/denied recipient mappings are skipped, not sent to a guessed mailbox. See [collection billing notifications](STAGING_CONFIGURATION.md#collection-billing-notifications).
+If collection billing notifications are required, set `BILLING_NOTIFICATION_USER_EMAIL` to the exact existing active portal user's email and verify current Accounting Collection read authority. Missing/denied recipient mappings are recorded as `SKIPPED`, not sent to a guessed mailbox. See [collection billing notifications](STAGING_CONFIGURATION.md#collection-billing-notifications).
 
-The API also runs in-process scheduled notifications and attachment cleanup. Review uptime and duplicate-job handling before using multiple API instances; per-process timers and rate-limit counters are not a coordinated multi-instance scheduler. The self-ping is not evidence that all scheduled jobs will run or mail will arrive.
+The API also runs in-process scheduled notifications, boot-time stale quarantine cleanup (POD, signature, and dispatch temp directories), and 60-second deletion outbox workers (`startPodDeletionCleanup` and `startSignatureDeletionCleanup`, sharing `PodStorageDeletion` under disjoint storage namespaces). Review uptime and duplicate-job handling before scaling to multiple API instances; per-process timers and rate-limit counters are not coordinated across instances.
 
 ## 9. Coordinate the API v1 cutover
 
@@ -243,8 +251,8 @@ Do not change `PERMISSION_MODE` from V1 to LEGACY as a rollback shortcut after a
 | Login works but writes fail | Exact allowed frontend origin, HTTPS cookies and session CSRF header; do not bypass origin/CSRF checks |
 | Entra reports a redirect mismatch | Exact Web redirect at the frontend origin with `/api/v1/auth/microsoft/callback` and clean `APP_URL` |
 | API reports missing tables or migration errors | Intended database/schema and committed migration deployment; no reset |
-| Attachments fail or disappear | Explicit provider, private bucket/key permissions, upload policy or persistent disk; inspect cleanup jobs before changing targets |
-| Mail changes after enabling SSO | Graph-first provider selection, sender mailbox and recipient mappings |
+| Attachments or signatures fail/disappear | Explicit provider, private bucket/key permissions, `SIGNATURE_UPLOAD_DIR` on Render `/data`, upload policy; inspect `PodStorageDeletion` cleanup jobs before changing targets |
+| Mail changes after enabling SSO | Check `MAIL_PROVIDER` (`auto` switches to Graph once `AZURE_*` are set; set `MAIL_PROVIDER=mock` or `smtp` if needed), `SMTP_FROM` sender mailbox, and `GET /api/v1/admin/integration-status` |
 | Data appears from the wrong environment | Stop writes; inspect Admin deployment identity and the actual Worker/API/database/storage target |
 
 Detailed references: [local setup](GETTING_STARTED.md), [Cloudflare details](CLOUDFLARE_DEPLOYMENT.md), [staging settings](STAGING_CONFIGURATION.md), [API v1 migration](API_V1_MIGRATION.md), [staging data operations](staging-seed.md), [permission rollout](GH-249-permission-rollout.md), [deployment blueprint](../render.yaml).
