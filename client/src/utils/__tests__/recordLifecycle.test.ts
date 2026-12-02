@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DeliveryRecord } from '../../types';
-import { canRecordTimeIn, dashboardRunDaysLate, deliveryScheduleState, hasValidRunTimeIn, isDashboardRunActionable, isDraftRecord, selectableStatuses, manilaToday, manilaDateTimeInput, manilaInputToIso, rescheduleDateError, isPriorityLocked, returnToDraftConsequences, submissionErrors } from '../recordLifecycle';
+import { canRecordTimeIn, dashboardRunDaysLate, deliveryScheduleState, hasValidRunTimeIn, isDashboardRunActionable, isDraftRecord, selectableStatuses, manilaToday, manilaDateTimeInput, manilaInputToIso, rescheduleDateError, isPriorityLocked, priorityLockedNote, PRIORITY_LOCKED_NOTE, RMA_PRIORITY_LOCKED_NOTE, returnToDraftConsequences, submissionErrors } from '../recordLifecycle';
 
 const record = (overrides: Partial<DeliveryRecord> = {}): DeliveryRecord => ({
   status: 'Scheduled', is_draft: 'No', driver: 'Assigned Driver', time_in: null,
@@ -192,4 +192,11 @@ test('Return to Draft is omitted from selectableStatuses for RMAs with started t
     assert.equal(selectableStatuses(startedRma, 'Admin').includes('Draft'), false);
     assert.equal(selectableStatuses(startedRma, 'TASS').includes('Draft'), false);
   }
+});
+
+test('locked-priority copy is category accurate and keeps the established non-RMA wording', () => {
+  assert.equal(PRIORITY_LOCKED_NOTE, 'Priority is locked after transport completion.');
+  assert.equal(priorityLockedNote('RMA'), RMA_PRIORITY_LOCKED_NOTE);
+  assert.equal(RMA_PRIORITY_LOCKED_NOTE, 'Priority is locked after RMA completion.');
+  for (const category of ['Deliveries', 'Procurement Pick-up', 'Sales Orders', undefined]) assert.equal(priorityLockedNote(category), PRIORITY_LOCKED_NOTE, String(category));
 });

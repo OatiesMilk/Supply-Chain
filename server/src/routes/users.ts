@@ -306,35 +306,22 @@ router.delete('/:id', requireAuth, requireResource('users', 'DELETE'), requireRo
   await mutateAdminAccount(prisma, req.user!.id, id, req.body, async (tx, actor, user) => {
   await assertAdminSurvives(tx, actor.id, user, user.role, false);
 
-  // Check for associated business records that would make deletion unsafe
-  const [
-    createdRecords,
-    modifiedRecords,
-    auditEntries,
-    createdProducts,
-    modifiedProducts,
-    createdCustomers,
-    modifiedCustomers,
-    createdSuppliers,
-    modifiedSuppliers,
-    comments,
-    remarkLogs,
-    additionRequests,
-  ] = await Promise.all([
-    tx.deliveryRecord.count({ where: { createdById: id } }),
-    tx.deliveryRecord.count({ where: { modifiedById: id } }),
-    tx.auditLog.count({ where: { changedById: id } }),
-    tx.product.count({ where: { createdById: id } }),
-    tx.product.count({ where: { modifiedById: id } }),
-    tx.customer.count({ where: { createdById: id } }),
-    tx.customer.count({ where: { modifiedById: id } }),
-    tx.supplier.count({ where: { createdById: id } }),
-    tx.supplier.count({ where: { modifiedById: id } }),
-    tx.comment.count({ where: { authorId: id } }),
-    tx.remarkLog.count({ where: { authorId: id } }),
-    // Requester provenance is ON DELETE RESTRICT; report it as linked history.
-    tx.masterDataAdditionRequest.count({ where: { requestedById: id } }),
-  ]);
+  // Check for associated business records that would make deletion unsafe.
+  // Sequential on purpose: these share one transaction connection, and pg@8
+  // deprecates (pg@9 rejects) overlapping queries on a single client.
+  const createdRecords = await tx.deliveryRecord.count({ where: { createdById: id } });
+  const modifiedRecords = await tx.deliveryRecord.count({ where: { modifiedById: id } });
+  const auditEntries = await tx.auditLog.count({ where: { changedById: id } });
+  const createdProducts = await tx.product.count({ where: { createdById: id } });
+  const modifiedProducts = await tx.product.count({ where: { modifiedById: id } });
+  const createdCustomers = await tx.customer.count({ where: { createdById: id } });
+  const modifiedCustomers = await tx.customer.count({ where: { modifiedById: id } });
+  const createdSuppliers = await tx.supplier.count({ where: { createdById: id } });
+  const modifiedSuppliers = await tx.supplier.count({ where: { modifiedById: id } });
+  const comments = await tx.comment.count({ where: { authorId: id } });
+  const remarkLogs = await tx.remarkLog.count({ where: { authorId: id } });
+  // Requester provenance is ON DELETE RESTRICT; report it as linked history.
+  const additionRequests = await tx.masterDataAdditionRequest.count({ where: { requestedById: id } });
 
   const totalLinked = createdRecords + modifiedRecords + auditEntries
     + createdProducts + modifiedProducts + createdCustomers + modifiedCustomers

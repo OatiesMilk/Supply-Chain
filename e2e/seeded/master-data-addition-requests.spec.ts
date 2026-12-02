@@ -15,14 +15,23 @@ function listRead(response: Response, status: string) {
     && url.searchParams.get('status') === status && url.searchParams.get('limit') !== '1';
 }
 
-test('TASS sees the request actions on RMA and validates the request dialog without sending', async ({ page }) => {
+test('TASS opens My Requests from the sidebar (not the RMA toolbar) and validates the request dialog without sending', async ({ page }) => {
   await login(page, 'TASS');
   await openScreen(page, 'rma', 'TASS');
   const toolbar = page.locator('#records-toolbar');
-  await expect(toolbar.getByRole('button', { name: 'Request Company / Supplier' })).toBeVisible();
-  await expect(toolbar.getByRole('button', { name: /^My Requests/ })).toBeVisible();
+  await expect(toolbar.getByRole('button', { name: 'New Record', exact: true })).toBeVisible();
+  await expect(toolbar.getByRole('button', { name: 'Request Company / Supplier' })).toHaveCount(0);
+  await expect(toolbar.getByRole('button', { name: /^My Requests/ })).toHaveCount(0);
 
-  await toolbar.getByRole('button', { name: 'Request Company / Supplier' }).click();
+  const mine = page.waitForResponse(response => listRead(response, 'ALL'));
+  await page.locator('#sidebar-nav').getByRole('button', { name: /^My Requests/ }).click();
+  await expect(page).toHaveURL(/\/my_requests$/);
+  expect((await mine).status()).toBe(200);
+  const view = page.locator('#my-requests-view');
+  await expect(view).toBeVisible();
+  await expect(view.getByRole('group', { name: 'Filter by status' })).toBeVisible();
+
+  await view.getByRole('button', { name: 'Request Company / Supplier' }).click();
   const dialog = page.getByRole('dialog', { name: 'Request to add company' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('radio', { name: 'Company' })).toHaveAttribute('aria-checked', 'true');
@@ -43,11 +52,16 @@ test('TASS sees the request actions on RMA and validates the request dialog with
   await expect(supplierDialog.getByText('Enter a valid email address')).toBeVisible();
   await supplierDialog.getByRole('button', { name: 'Cancel' }).click();
   await expect(supplierDialog).toBeHidden();
+});
 
-  const mine = page.waitForResponse(response => listRead(response, 'ALL'));
-  await toolbar.getByRole('button', { name: /^My Requests/ }).click();
-  expect((await mine).status()).toBe(200);
-  await expect(page.getByRole('dialog', { name: 'My addition requests' })).toBeVisible();
+test('TASS legacy request links and the kebab-case alias land on My Requests', async ({ page }) => {
+  await login(page, 'TASS');
+  await page.goto('/my-requests');
+  await expect(page).toHaveURL(/\/my_requests$/);
+  await expect(page.locator('#my-requests-view')).toBeVisible();
+  await page.goto('/rma?request=00000000-0000-0000-0000-000000000000');
+  await expect(page).toHaveURL(/\/my_requests\?request=00000000-0000-0000-0000-000000000000$/);
+  await expect(page.locator('#my-requests-view')).toBeVisible();
 });
 
 test('TASS can open Request to add company from the RMA form without losing it', async ({ page }) => {
@@ -68,17 +82,14 @@ test('TASS can open Request to add company from the RMA form without losing it',
   await expect(category, 'the in-progress RMA form keeps its values').toHaveValue(chosen);
 });
 
-test('TASS sees Request Supplier and My Requests on Suppliers', async ({ page }) => {
+test('TASS Suppliers toolbar carries no request actions; My Requests is the single entry point', async ({ page }) => {
   await login(page, 'TASS');
   await openScreen(page, 'suppliers', 'TASS');
   const main = page.locator('#main-routed-view');
   await expect(main.getByRole('button', { name: 'New Supplier' })).toHaveCount(0);
-  await main.getByRole('button', { name: 'Request Supplier' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Request to add supplier' });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole('radiogroup')).toHaveCount(0);
-  await dialog.getByRole('button', { name: 'Cancel' }).click();
-  await expect(main.getByRole('button', { name: /^My Requests/ })).toBeVisible();
+  await expect(main.getByRole('button', { name: 'Request Supplier' })).toHaveCount(0);
+  await expect(main.getByRole('button', { name: /^My Requests/ })).toHaveCount(0);
+  await expect(page.locator('#sidebar-nav').getByRole('button', { name: /^My Requests/ })).toBeVisible();
 });
 
 test('Admin sees the Addition Requests tab and the queue loads', async ({ page }) => {
@@ -105,5 +116,9 @@ for (const role of ['SALES_COORDINATOR', 'LOGISTICS'] as const) {
     expect((await page.request.get(apiUrl('/master-data-requests'))).status()).toBe(403);
     await openScreen(page, 'suppliers', role);
     await expect(page.locator('#main-routed-view').getByRole('button', { name: 'Request Supplier' })).toHaveCount(0);
+    await expect(page.locator('#sidebar-nav').getByRole('button', { name: /^My Requests/ })).toHaveCount(0);
+    await page.goto('/my_requests');
+    await expect(page).toHaveURL(/\/dashboard$/);
+    await expect(page.locator('#my-requests-view')).toHaveCount(0);
   });
 }

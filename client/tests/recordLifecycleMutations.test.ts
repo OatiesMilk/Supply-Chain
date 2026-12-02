@@ -128,3 +128,51 @@ test('ordinary edit preconditions preserve the editor snapshot instead of refres
   assert.equal(read.mock.callCount(), 0);
   client.clear();
 });
+
+test('RMA PUT falls back to the displayed rma_version, strips rma_version and never fetches a fresh version', async () => {
+  const client = createQueryClient();
+  client.setQueryData(['records', 'paged', {}], { rows: [{ id: 'rma', category: 'RMA', rma_version: 4, edit_version: 'record:rma' }], total: 1 });
+  const read = mock.method(api, 'getRecord', async () => { throw new Error('Fetching a fresh version would hide a stale edit'); });
+  const put = mock.method(api, 'updateRecord', async (_id, data) => ({ id: 'rma', category: 'RMA', priority: data.priority, rma_version: 5 }));
+  const options = createUpdateRecordMutationOptions(client);
+  await options.mutationFn({ id: 'rma', updates: { priority: '3 - High', remarks: 'Priority set to 3 - High', rma_version: 9 } });
+  const sent = put.mock.calls[0].arguments[1] as Record<string, unknown>;
+  assert.equal(sent.expected_version, 4, 'cached list row supplies the precondition');
+  assert.equal('rma_version' in sent, false, 'read-only rma_version is never sent');
+  assert.equal('expected_edit_version' in sent, false, 'RMA writes are guarded by expected_version only');
+  // An explicit caller version wins, even when stale and even when it is zero.
+  await options.mutationFn({ id: 'rma', updates: { priority: '3 - High', remarks: 'Priority', expected_version: 2 } });
+  assert.equal(put.mock.calls[1].arguments[1].expected_version, 2);
+  await options.mutationFn({ id: 'rma', updates: { priority: '3 - High', remarks: 'Priority', expected_version: 0 } });
+  assert.equal(put.mock.calls[2].arguments[1].expected_version, 0);
+  assert.equal(read.mock.callCount(), 0);
+  client.clear();
+});
+
+test('RMA PATCH status outside completion forwards an explicit version or falls back to the displayed one', async () => {
+  const client = createQueryClient();
+  client.setQueryData(['records', 'detail', 'rma'], { id: 'rma', category: 'RMA', rma_version: 7 });
+  const read = mock.method(api, 'getRecord', async () => { throw new Error('No fresh read outside completion'); });
+  const patch = mock.method(api, 'patchStatus', async (_id, status) => ({ id: 'rma', category: 'RMA', status }));
+  const options = createUpdateRecordMutationOptions(client);
+  await options.mutationFn({ id: 'rma', updates: { status: 'On-Hold', remarks: 'Waiting on parts' } });
+  assert.equal(patch.mock.calls[0].arguments[3]?.expected_version, 7);
+  await options.mutationFn({ id: 'rma', updates: { status: 'Pending', remarks: 'Resume', expected_version: 3 } });
+  assert.equal(patch.mock.calls[1].arguments[3]?.expected_version, 3, 'explicit stale version is preserved for server conflict detection');
+  assert.equal(read.mock.callCount(), 0);
+  client.clear();
+});
+
+test('non-RMA writes get no expected_version and keep the cached edit token fallback', async () => {
+  const client = createQueryClient();
+  client.setQueryData(['records', 'detail', 'run'], { id: 'run', category: 'Deliveries', edit_version: 'record:shown' });
+  const put = mock.method(api, 'updateRecord', async (_id, data) => ({ id: 'run', category: 'Deliveries', ...data }));
+  const patch = mock.method(api, 'patchStatus', async () => ({ id: 'run', category: 'Deliveries', status: 'On-Hold' }));
+  const options = createUpdateRecordMutationOptions(client);
+  await options.mutationFn({ id: 'run', updates: { priority: '3 - High', remarks: 'Priority' } });
+  assert.equal(put.mock.calls[0].arguments[1].expected_edit_version, 'record:shown');
+  assert.equal('expected_version' in put.mock.calls[0].arguments[1], false);
+  await options.mutationFn({ id: 'run', updates: { status: 'On-Hold', remarks: 'Hold' } });
+  assert.equal(patch.mock.calls[0].arguments[3]?.expected_version, undefined);
+  client.clear();
+});
